@@ -30,19 +30,31 @@ enum AntigravityOAuthClient {
         ]
     }
 
-    /// 返回按优先级排序的候选客户端（第一个为已验证可用的）
-    static func candidates() -> [Pair] {
-        lock.lock(); defer { lock.unlock() }
-        if let memo { return memo }
+    /// 不需要扫描文件的候选：环境变量、上次验证可用的客户端
+    static func quickCandidates() -> [Pair] {
         var out: [Pair] = []
         let env = ProcessInfo.processInfo.environment
         if let id = env["CCBAR_ANTIGRAVITY_CLIENT_ID"], let secret = env["CCBAR_ANTIGRAVITY_CLIENT_SECRET"] {
             out.append(Pair(id: id, secret: secret))
         }
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
-           let saved = try? JSONDecoder().decode(Pair.self, from: data) {
+           let saved = try? JSONDecoder().decode(Pair.self, from: data), !out.contains(saved) {
             out.append(saved)
         }
+        return out
+    }
+
+    /// 返回按优先级排序的全部候选（必要时扫描本机 Antigravity 程序，结果在进程内缓存）
+    static func candidates() -> [Pair] {
+        var out = quickCandidates()
+        for pair in scanned() where !out.contains(pair) { out.append(pair) }
+        return out
+    }
+
+    private static func scanned() -> [Pair] {
+        lock.lock(); defer { lock.unlock() }
+        if let memo { return memo }
+        var out: [Pair] = []
         for path in candidateFiles where FileManager.default.fileExists(atPath: path) {
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped) else { continue }
             let ids = scan(data, prefix: "\(projectNumber)-", charset: lowerAlnum, suffix: ".apps.googleusercontent.com")
@@ -59,13 +71,7 @@ enum AntigravityOAuthClient {
 
     /// 记住验证可用的客户端
     static func remember(_ pair: Pair) {
-        lock.lock(); defer { lock.unlock() }
         if let data = try? JSONEncoder().encode(pair) { UserDefaults.standard.set(data, forKey: defaultsKey) }
-        if var list = memo {
-            list.removeAll { $0 == pair }
-            list.insert(pair, at: 0)
-            memo = list
-        }
     }
 
     private static let lowerAlnum: Set<UInt8> = Set(Array("abcdefghijklmnopqrstuvwxyz0123456789".utf8))

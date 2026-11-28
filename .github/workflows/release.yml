@@ -1,0 +1,29 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build universal app
+        run: UNIVERSAL=1 VERSION="${GITHUB_REF_NAME#v}" scripts/build-app.sh
+      - name: Package
+        run: |
+          cd build
+          ditto -c -k --keepParent cc-bar.app "cc-bar-${GITHUB_REF_NAME}.zip"
+          shasum -a 256 "cc-bar-${GITHUB_REF_NAME}.zip" > "cc-bar-${GITHUB_REF_NAME}.zip.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/cc-bar-*.zip build/cc-bar-*.zip.sha256 \
+            --title "cc-bar $GITHUB_REF_NAME" --generate-notes

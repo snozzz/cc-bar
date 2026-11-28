@@ -98,30 +98,33 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
         return (access, true)
     }
 
-    /// 依次尝试本机 Antigravity 中找到的 OAuth 客户端，记住第一个可用的
+    /// 依次尝试 OAuth 客户端：先用上次验证可用的，不行再扫描本机 Antigravity 程序；记住第一个可用的
     static func refreshRequest(refreshToken: String) async throws -> [String: Any] {
-        let clients = AntigravityOAuthClient.candidates()
-        guard !clients.isEmpty else {
-            throw ProviderError.refreshFailed("未找到本机 Antigravity 安装（需要其 OAuth 客户端来刷新 token）")
-        }
-        var lastError: Error = ProviderError.refreshFailed("未知错误")
-        for client in clients {
-            do {
-                let resp = try await HTTP.form(URL(string: "https://oauth2.googleapis.com/token")!, fields: [
-                    "client_id": client.id,
-                    "client_secret": client.secret,
-                    "refresh_token": refreshToken,
-                    "grant_type": "refresh_token",
-                ])
-                AntigravityOAuthClient.remember(client)
-                return resp
-            } catch let error as HTTPError {
-                lastError = error
-                // invalid_client / unauthorized_client：换下一个客户端；invalid_grant：token 本身失效
-                if case .status(_, let body) = error, body.contains("invalid_grant") { break }
-            } catch {
-                lastError = error
-                break
+        var tried = Set<AntigravityOAuthClient.Pair>()
+        var lastError: Error = ProviderError.refreshFailed("未找到本机 Antigravity 安装（需要其 OAuth 客户端来刷新 token）")
+        for phase in 0..<2 {
+            let list = phase == 0 ? AntigravityOAuthClient.quickCandidates() : AntigravityOAuthClient.candidates()
+            for client in list where !tried.contains(client) {
+                tried.insert(client)
+                do {
+                    let resp = try await HTTP.form(URL(string: "https://oauth2.googleapis.com/token")!, fields: [
+                        "client_id": client.id,
+                        "client_secret": client.secret,
+                        "refresh_token": refreshToken,
+                        "grant_type": "refresh_token",
+                    ])
+                    AntigravityOAuthClient.remember(client)
+                    return resp
+                } catch let error as HTTPError {
+                    lastError = error
+                    // invalid_grant：refresh token 本身已失效，换客户端也没用
+                    if case .status(_, let body) = error, body.contains("invalid_grant") {
+                        throw ProviderError.refreshFailed("登录已失效，请重新登录该账号")
+                    }
+                    // 其它（invalid_client / unauthorized_client）：换下一个客户端
+                } catch {
+                    throw ProviderError.refreshFailed(error.localizedDescription)
+                }
             }
         }
         throw ProviderError.refreshFailed(lastError.localizedDescription)

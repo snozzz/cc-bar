@@ -1,6 +1,11 @@
 import XCTest
 @testable import CCBarCore
 
+/// CI 机器上没有可用的登录钥匙串，跳过依赖钥匙串的测试
+func skipWithoutKeychain() throws {
+    try XCTSkipIf(ProcessInfo.processInfo.environment["CI"] != nil, "keychain unavailable on CI")
+}
+
 final class CoreTests: XCTestCase {
     func testISODates() {
         XCTAssertNotNil(J.parseISO("2026-11-28T11:49:59.993839+00:00"))
@@ -26,6 +31,7 @@ final class CoreTests: XCTestCase {
     }
 
     func testKeychainRoundTrip() throws {
+        try skipWithoutKeychain()
         let service = "cc-bar.test.\(UUID().uuidString.prefix(6))"
         let value = #"{"a":"b \"quoted\" 中文","n":1}"#
         try Keychain.write(service: service, account: "t", value: value)
@@ -130,6 +136,7 @@ final class LineSplitterTests: XCTestCase {
 
 final class SecretTests: XCTestCase {
     func testLargeSecretRoundTrip() throws {
+        try skipWithoutKeychain()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-secret-\(UUID().uuidString)/accounts.json")
         let store = AccountStore(file: file)
         let account = SavedAccount(provider: .codex, identity: "x", email: "x@y.z", plan: nil)
@@ -143,6 +150,7 @@ final class SecretTests: XCTestCase {
     }
 
     func testKeychainLargeValueFallsBackToArgv() throws {
+        try skipWithoutKeychain()
         let service = "cc-bar.test.\(UUID().uuidString.prefix(6))"
         let value = String(repeating: "x", count: 5000)
         try Keychain.write(service: service, account: "t", value: value)

@@ -39,6 +39,7 @@ final class AccountTests: XCTestCase {
     func cred(_ email: String, _ token: String) -> Credential { Credential(json: ["email": email, "token": token])! }
 
     func testAutoCaptureAndSwitch() async throws {
+        try skipWithoutKeychain()
         fake.live = cred("a@x.com", "t1")
         let s1 = await manager.syncLive(.codex)
         XCTAssertEqual(s1.account?.email, "a@x.com")

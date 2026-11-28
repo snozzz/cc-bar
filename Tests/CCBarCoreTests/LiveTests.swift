@@ -24,3 +24,51 @@ final class LiveTests: XCTestCase {
         XCTAssertFalse(snap.sections.isEmpty)
     }
 }
+
+/// 真实环境的端到端切换测试（会临时切换 agy 的登录账号并在结束时还原）。
+/// 需要 CCBAR_LIVE_SWITCH=1，且 Antigravity Tools 中有一个与 agy 当前不同的账号。
+final class LiveSwitchTests: XCTestCase {
+    func testAntigravitySwitchRoundTrip() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["CCBAR_LIVE_SWITCH"] == "1")
+        let original = try XCTUnwrap(Keychain.read(service: "gemini", account: "antigravity"))
+        defer {
+            if Keychain.read(service: "gemini", account: "antigravity") != original {
+                try? Keychain.write(service: "gemini", account: "antigravity", value: original)
+            }
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-live-\(UUID().uuidString)/accounts.json")
+        let manager = AccountManager(store: AccountStore(file: file))
+        defer {
+            for a in manager.store.all() { manager.store.remove(a) }
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        }
+
+        let live = await manager.syncLive(.antigravity)
+        let me = try XCTUnwrap(live.account)
+        let imported = await manager.importAntigravityTools()
+        try XCTSkipIf(imported == 0, "no second account to switch to")
+        let other = try XCTUnwrap(manager.store.all(.antigravity).first { $0.id != me.id })
+
+        // 切到另一个账号
+        try await manager.switchTo(other)
+        let afterSwitch = await manager.syncLive(.antigravity)
+        XCTAssertEqual(afterSwitch.account?.id, other.id)
+        let usage = await manager.fetchUsage(other, liveCredential: afterSwitch.credential)
+        XCTAssertNil(usage.error)
+        XCTAssertNotNil(usage.snapshot)
+        print("switched to \(other.email ?? "?"): \(usage.snapshot?.primaryWindows.map { "\($0.title) \(Int($0.usedPercent))%" } ?? [])")
+
+        // 切回
+        try await manager.switchTo(me)
+        let back = await manager.syncLive(.antigravity)
+        XCTAssertEqual(back.account?.id, me.id)
+        let restored = try XCTUnwrap(Keychain.read(service: "gemini", account: "antigravity"))
+        // 内容等价（JSON 字段顺序可能不同）
+        func decode(_ s: String) -> NSDictionary? {
+            let b64 = s.hasPrefix("go-keyring-base64:") ? String(s.dropFirst(18)) : s
+            return Data(base64Encoded: b64).flatMap { try? JSONSerialization.jsonObject(with: $0) as? NSDictionary }
+        }
+        XCTAssertEqual(J.string((decode(restored)?["token"] as? [String: Any])?["refresh_token"]),
+                       J.string((decode(original)?["token"] as? [String: Any])?["refresh_token"]))
+    }
+}

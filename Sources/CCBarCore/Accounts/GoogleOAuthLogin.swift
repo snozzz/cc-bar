@@ -39,7 +39,9 @@ public final class GoogleOAuthLogin: @unchecked Sendable {
 
     /// 打开浏览器完成授权，返回 agy 格式的凭据
     public func login(openURL: @escaping (URL) -> Void) async throws -> Credential {
-        guard let client = AntigravityOAuthClient.candidates().first else { throw LoginError.noClient }
+        guard let client = AntigravityOAuthClient.quickCandidates().first ?? AntigravityOAuthClient.candidates().first else {
+            throw LoginError.noClient
+        }
         let verifier = Self.randomString(64)
         let challenge = Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncoded()
         state = Self.randomString(24)
