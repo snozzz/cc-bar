@@ -4,9 +4,6 @@ import Foundation
 /// - 元数据（邮箱、套餐、备注）：~/Library/Application Support/cc-bar/accounts.json
 /// - 凭据：~/Library/Application Support/cc-bar/secrets/<provider>.<id>.bin（AES-GCM 加密，主密钥在钥匙串 `cc-bar.master`）
 public final class AccountStore: @unchecked Sendable {
-    /// 旧版本把凭据直接存在钥匙串里，读取时自动迁移
-    static let legacyKeychainService = "cc-bar.accounts"
-
     private let file: URL
     private let secretsDir: URL
     private let lock = NSLock()
@@ -51,7 +48,6 @@ public final class AccountStore: @unchecked Sendable {
             persist()
         }
         try? FileManager.default.removeItem(at: secretFile(account))
-        Keychain.delete(service: Self.legacyKeychainService, account: keychainKey(account))
     }
 
     public func move(_ provider: ProviderID, from source: IndexSet, to destination: Int) {
@@ -68,24 +64,17 @@ public final class AccountStore: @unchecked Sendable {
 
     // MARK: - 凭据
 
-    private func keychainKey(_ account: SavedAccount) -> String { "\(account.provider.rawValue).\(account.id)" }
+    private func fileKey(_ account: SavedAccount) -> String { "\(account.provider.rawValue).\(account.id)" }
 
     private func secretFile(_ account: SavedAccount) -> URL {
-        secretsDir.appendingPathComponent("\(keychainKey(account)).bin")
+        secretsDir.appendingPathComponent("\(fileKey(account)).bin")
     }
 
     public func secret(for account: SavedAccount) -> Credential? {
         if let cached = lock.withLock({ secrets[account.id] }) { return cached }
-        var cred: Credential?
-        if let sealed = try? Data(contentsOf: secretFile(account)), let data = try? SecretBox.open(sealed) {
-            cred = Credential(data: data)
-        } else if let raw = Keychain.read(service: Self.legacyKeychainService, account: keychainKey(account)) {
-            cred = Credential(data: Data(raw.utf8))
-            if let cred, (try? writeSecretFile(cred, for: account)) != nil {
-                Keychain.delete(service: Self.legacyKeychainService, account: keychainKey(account))
-            }
-        }
-        if let cred { lock.withLock { secrets[account.id] = cred } }
+        guard let sealed = try? Data(contentsOf: secretFile(account)), let data = try? SecretBox.open(sealed) else { return nil }
+        let cred = Credential(data: data)
+        lock.withLock { secrets[account.id] = cred }
         return cred
     }
 
