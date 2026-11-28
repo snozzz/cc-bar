@@ -30,6 +30,18 @@ public protocol UsageProvider: AnyObject, Sendable {
     func cleanupIsolated(dir: URL)
 }
 
+/// 工作区支持（目前仅 Codex）：同一个登录可以在多个工作区之间切换，各自有独立额度
+public protocol WorkspaceProvider: UsageProvider {
+    /// 该登录可访问的工作区（按服务端顺序）
+    func workspaces(for credential: Credential) async throws -> [Workspace]
+    /// 凭据当前选中的工作区
+    func selectedWorkspace(_ credential: Credential) -> String?
+    /// 查询指定工作区的额度
+    func fetchUsage(_ credential: Credential, isLive: Bool, workspace: String) async throws -> (UsageSnapshot, Credential?)
+    /// 返回切换到指定工作区后的凭据（refresh token 不变）
+    func credential(_ credential: Credential, selecting workspace: String) async throws -> Credential
+}
+
 public extension UsageProvider {
     func isolatedLoginCommand(dir: URL) -> (env: [String: String], command: String)? { nil }
     func readIsolated(dir: URL) -> Credential? { nil }

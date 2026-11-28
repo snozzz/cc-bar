@@ -122,7 +122,9 @@ final class AppState: ObservableObject {
         let manager = self.manager
         let live = await manager.syncLive(id)
         let saved = manager.store.all(id)
-        let previous = Dictionary(uniqueKeysWithValues: (states[id]?.accounts ?? []).map { ($0.id, $0) })
+        let previousRows = states[id]?.accounts ?? []
+        let previousByAccount = Dictionary(grouping: previousRows, by: { $0.account.id })
+        let previousByID = Dictionary(previousRows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let now = Date()
 
         // 当前账号每次都刷新；其它账号最多每 10 分钟刷新一次，减少请求
@@ -130,29 +132,32 @@ final class AppState: ObservableObject {
         var kept: [AccountUsage] = []
         for account in saved {
             let isActive = account.id == live.account?.id
-            if !isActive, !force, let prev = previous[account.id], prev.snapshot != nil,
+            if !isActive, !force, let prev = previousByAccount[account.id], prev.allSatisfy({ $0.snapshot != nil }),
                let at = inactiveFetchedAt[account.id], now.timeIntervalSince(at) < 600 {
-                kept.append(AccountUsage(account: account, isActive: false, snapshot: prev.snapshot,
-                                         error: prev.error, needsRelogin: prev.needsRelogin, updatedAt: prev.updatedAt))
+                kept += prev.map { var u = $0; u.account = account; u.isActive = false; return u }
                 continue
             }
             toFetch.append((account, isActive ? live.credential : nil))
         }
-        let fetched = await withTaskGroup(of: AccountUsage.self) { group in
+        let fetched = await withTaskGroup(of: [AccountUsage].self) { group in
             for (account, cred) in toFetch {
                 group.addTask { await manager.fetchUsage(account, liveCredential: cred) }
             }
             var out: [AccountUsage] = []
-            for await usage in group { out.append(usage) }
+            for await rows in group { out += rows }
             return out
         }
-        for usage in fetched where !usage.isActive { inactiveFetchedAt[usage.id] = now }
+        for usage in fetched where usage.account.id != live.account?.id { inactiveFetchedAt[usage.account.id] = now }
 
+        // 按账号顺序排列，同一账号内保持工作区顺序
         let order = Dictionary(uniqueKeysWithValues: saved.enumerated().map { ($1.id, $0) })
-        var all = (fetched + kept).sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
+        var all = (fetched + kept).enumerated().sorted {
+            let a = order[$0.element.account.id] ?? 0, b = order[$1.element.account.id] ?? 0
+            return a != b ? a < b : $0.offset < $1.offset
+        }.map(\.element)
         // 保留上一次成功的数据，避免偶发失败（如 429）时界面清空
         all = all.map { usage in
-            guard usage.snapshot == nil, let prev = previous[usage.id]?.snapshot else { return usage }
+            guard usage.snapshot == nil, let prev = previousByID[usage.id]?.snapshot else { return usage }
             var u = usage
             u.snapshot = prev
             return u
@@ -178,13 +183,14 @@ final class AppState: ObservableObject {
 
     // MARK: - 账号操作
 
-    func switchTo(_ account: SavedAccount) {
+    func switchTo(_ usage: AccountUsage) {
         guard switching == nil else { return }
-        switching = account.id
+        let account = usage.account
+        switching = usage.id
         Task {
             defer { switching = nil }
             do {
-                try await manager.switchTo(account)
+                try await manager.switchTo(account, workspace: usage.workspace?.id)
                 await refresh(account.provider)
                 let hint: String
                 switch account.provider {
@@ -192,7 +198,8 @@ final class AppState: ObservableObject {
                 case .codex: hint = "新开的 Codex 会话将使用该账号"
                 case .antigravity: hint = "新开的 agy 会话将使用该账号"
                 }
-                showToast("已切换到 \(account.displayName)，\(hint)")
+                let target = usage.workspace.map { "\(account.displayName)（\($0.plan ?? $0.title)）" } ?? account.displayName
+                showToast("已切换到 \(target)，\(hint)")
             } catch where ProviderError.isLoginExpired(error) {
                 markNeedsRelogin(account)
                 showToast("「\(account.displayName)」的登录已失效（可能在 CLI 里 logout 过），请点「重新登录」")
@@ -203,9 +210,12 @@ final class AppState: ObservableObject {
     }
 
     private func markNeedsRelogin(_ account: SavedAccount) {
-        guard let i = states[account.provider]?.accounts.firstIndex(where: { $0.id == account.id }) else { return }
-        states[account.provider]?.accounts[i].needsRelogin = true
-        states[account.provider]?.accounts[i].error = ProviderError.loginExpired("").localizedDescription
+        guard var rows = states[account.provider]?.accounts else { return }
+        for i in rows.indices where rows[i].account.id == account.id {
+            rows[i].needsRelogin = true
+            rows[i].error = ProviderError.loginExpired("").localizedDescription
+        }
+        states[account.provider]?.accounts = rows
     }
 
     /// 登录已失效的账号：重新登录后自动更新到原来的条目
@@ -221,16 +231,15 @@ final class AppState: ObservableObject {
 
     func remove(_ account: SavedAccount) {
         manager.remove(account)
-        states[account.provider]?.accounts.removeAll { $0.id == account.id }
+        states[account.provider]?.accounts.removeAll { $0.account.id == account.id }
         showToast("已删除 \(account.displayName)")
     }
 
     func rename(_ account: SavedAccount, to label: String) {
         manager.rename(account, to: label)
-        if let i = states[account.provider]?.accounts.firstIndex(where: { $0.id == account.id }),
-           let updated = manager.store.account(id: account.id) {
-            states[account.provider]?.accounts[i].account = updated
-        }
+        guard let updated = manager.store.account(id: account.id), var rows = states[account.provider]?.accounts else { return }
+        for i in rows.indices where rows[i].account.id == account.id { rows[i].account = updated }
+        states[account.provider]?.accounts = rows
     }
 
     /// 在终端里执行官方登录命令（隔离目录，不影响 CLI 当前账号），并等待新账号出现

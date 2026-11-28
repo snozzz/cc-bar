@@ -4,7 +4,7 @@ import Foundation
 public struct SavedAccount: Codable, Identifiable, Hashable, Sendable {
     public var id: String
     public var provider: ProviderID
-    /// 稳定身份标识：Claude=账户UUID:组织UUID，Codex=用户ID:工作区ID，Antigravity=邮箱
+    /// 稳定身份标识：Claude=账户UUID:组织UUID，Codex=ChatGPT 用户 ID（一个登录可含多个工作区），Antigravity=邮箱
     public var identity: String
     public var email: String?
     /// 用户自定义备注名

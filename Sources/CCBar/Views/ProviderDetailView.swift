@@ -20,6 +20,10 @@ struct ProviderDetailView: View {
                     notLoggedInCard
                 }
 
+                if let active = ps.active, let target = QuotaHint.target(active: active, others: ps.others) {
+                    QuotaHint(provider: provider, target: target)
+                }
+
                 if !ps.others.isEmpty {
                     OtherAccountsCard(provider: provider, accounts: ps.others)
                 }
@@ -123,13 +127,14 @@ struct AccountHeader: View {
                     Text(usage.account.displayName)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1).truncationMode(.middle)
-                    if let plan = usage.snapshot?.plan ?? usage.account.plan {
+                    if let plan = usage.plan {
                         PlanBadge(plan: plan, color: provider.accent)
                     }
                 }
                 HStack(spacing: 4) {
                     Circle().fill(Color.green).frame(width: 5, height: 5)
-                    Text(usage.account.label != nil ? (usage.account.email ?? "当前账号") : "当前账号")
+                    Text([usage.account.label != nil ? (usage.account.email ?? "当前账号") : "当前账号", usage.workspaceTitle]
+                        .compactMap { $0 }.joined(separator: " · "))
                         .lineLimit(1).truncationMode(.middle)
                 }
                 .font(.system(size: 10.5)).foregroundStyle(.secondary)
@@ -150,7 +155,7 @@ struct AccountMenu: View {
             Section("切换账号") {
                 ForEach(ps.accounts) { u in
                     Button {
-                        if !u.isActive { state.switchTo(u.account) }
+                        if !u.isActive { state.switchTo(u) }
                     } label: {
                         if u.isActive {
                             Label(menuTitle(u), systemImage: "checkmark")
@@ -180,7 +185,8 @@ struct AccountMenu: View {
 
     private func menuTitle(_ u: AccountUsage) -> String {
         var t = u.account.displayName
-        if let plan = u.snapshot?.plan ?? u.account.plan { t += "  ·  \(plan)" }
+        if let plan = u.plan { t += "  ·  \(plan)" }
+        if let ws = u.workspace, !ws.personal { t += "  ·  \(ws.title)" }
         if let s = u.snapshot?.sessionWindow { t += "  ·  5h \(Format.percent(s.usedPercent))" }
         return t
     }
@@ -194,7 +200,8 @@ struct OtherAccountsCard: View {
     var body: some View {
         Card(padding: 10) {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "其它账号", trailing: "\(accounts.count) 个")
+                SectionTitle(text: accounts.contains { $0.workspace != nil } ? "其它账号 / 工作区" : "其它账号",
+                             trailing: "\(accounts.count) 个")
                 ForEach(accounts) { u in
                     HStack(spacing: 8) {
                         Avatar(text: u.account.displayName, color: provider.accent.opacity(0.7), size: 22)
@@ -202,8 +209,12 @@ struct OtherAccountsCard: View {
                             HStack(spacing: 5) {
                                 Text(u.account.displayName).font(.system(size: 11.5, weight: .medium))
                                     .lineLimit(1).truncationMode(.middle)
-                                if let plan = u.snapshot?.plan ?? u.account.plan {
+                                if let plan = u.plan {
                                     PlanBadge(plan: plan, color: provider.accent)
+                                }
+                                if let ws = u.workspace {
+                                    Text(ws.title).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.tail)
                                 }
                             }
                             if u.needsRelogin {
@@ -226,7 +237,7 @@ struct OtherAccountsCard: View {
                             Button("重新登录") { state.relogin(u.account) }
                                 .buttonStyle(PillButtonStyle(color: .orange))
                         } else {
-                            Button("切换") { state.switchTo(u.account) }
+                            Button("切换") { state.switchTo(u) }
                                 .buttonStyle(PillButtonStyle(color: provider.accent))
                                 .disabled(state.switching != nil)
                         }
@@ -320,5 +331,55 @@ struct ReloginBanner: View {
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+    }
+}
+
+/// 当前额度用完、而其它账号 / 工作区还有余量时，提示一键切换
+struct QuotaHint: View {
+    @EnvironmentObject var state: AppState
+    let provider: ProviderID
+    let target: AccountUsage
+
+    static func level(_ u: AccountUsage) -> Double? {
+        guard let snap = u.snapshot else { return nil }
+        let values = [snap.sessionWindow?.usedPercent, snap.weeklyWindow?.usedPercent].compactMap { $0 }
+        return values.max()
+    }
+
+    /// 当前已用完（≥100%）时，挑一个用量最低（<90%）且可切换的
+    static func target(active: AccountUsage, others: [AccountUsage]) -> AccountUsage? {
+        guard let current = level(active), current >= 100 else { return nil }
+        return others
+            .filter { !$0.needsRelogin && $0.workspace?.switchable != false }
+            .compactMap { u in level(u).map { (u, $0) } }
+            .filter { $0.1 < 90 }
+            .min { $0.1 < $1.1 }?.0
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.left.arrow.right.circle.fill").foregroundStyle(provider.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("当前额度已用完").font(.system(size: 11.5, weight: .semibold))
+                Text("\(name) 还有余量（已用 \(Format.percent(Self.level(target) ?? 0))），切换后新开的会话生效")
+                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            if state.switching == target.id {
+                ProgressView().controlSize(.mini)
+            } else {
+                Button("切换") { state.switchTo(target) }
+                    .buttonStyle(PillButtonStyle(color: provider.accent, filled: true))
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(provider.accent.opacity(0.1)))
+    }
+
+    private var name: String {
+        var n = target.account.displayName
+        if let ws = target.workspace { n += "（\(target.plan ?? ws.title)）" }
+        return n
     }
 }

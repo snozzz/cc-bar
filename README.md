@@ -27,6 +27,7 @@
   - 添加新账号**不需要先退出**旧账号——点「添加账号」，在弹出的终端里完成官方登录即可。登录在独立的临时目录里进行，CLI 当前的账号完全不受影响（Antigravity 支持直接用 Google 账号登录，或从 Antigravity Tools 导入）；
   - 之后在菜单里**一键切换**，其它账号的额度也能同时看到，方便挑一个还有余量的号；
   - 某个账号的登录失效了（例如在 CLI 里 logout 过），会标出「登录已失效」，点「重新登录」即可恢复，原来的备注名保留。
+- **Codex 工作区**：同一个 ChatGPT 账号如果同时有个人 Plus 和 Business（Team）/ Enterprise 工作区，各工作区的额度会分开显示，一键切换，不需要重新登录；当前额度用完时会提示切换到还有余量的账号或工作区。
 - **菜单栏图标**：每个 AI 两条小横条（上：5 小时，下：本周），可选显示百分比；可设为自动（显示用量最高的）、全部或指定某个 AI。
 - **额度提醒**：用量超过 80% / 95%、以及高用量窗口重置时发送系统通知。
 - **轻量**：原生 Swift（AppKit + SwiftUI），无第三方依赖，App 约 1.6 MB（通用包 2.9 MB），空闲时内存约 20 MB；成本统计增量扫描，日常刷新只读新增的日志。
@@ -36,7 +37,7 @@
 | | 额度来源 | 账号凭据位置 | 成本统计 |
 |---|---|---|---|
 | **Claude Code** | `api.anthropic.com/api/oauth/usage`（5 小时 / 本周 / Opus·Sonnet 周 / 额外用量） | 钥匙串 `Claude Code-credentials` + `~/.claude.json` | `~/.claude/projects/**/*.jsonl` |
-| **Codex** | `chatgpt.com/backend-api/wham/usage`（5 小时 / 本周 / 代码审查 / Credits） | `~/.codex/auth.json` | `~/.codex/sessions/**/*.jsonl(.zst)` |
+| **Codex** | `chatgpt.com/backend-api/wham/usage`（5 小时 / 本周 / 代码审查 / Credits，按工作区分别查询） | `~/.codex/auth.json` | `~/.codex/sessions/**/*.jsonl(.zst)` |
 | **Antigravity** | cloudcode-pa `retrieveUserQuotaSummary`（模型组 5 小时 / 本周）+ `fetchAvailableModels`（各模型剩余） | 钥匙串 `gemini` / `antigravity`（agy CLI） | 暂不支持（本地无 token 日志） |
 
 ## 安装
@@ -63,6 +64,15 @@ INSTALL=1 scripts/build-app.sh     # 构建并安装到 /Applications，随后�
 2. **添加账号**：在终端里用一个**临时的独立配置目录**运行官方登录命令（Claude：`CLAUDE_CONFIG_DIR` + `CLAUDE_SECURESTORAGE_CONFIG_DIR`；Codex：`CODEX_HOME`），登录完成后 cc-bar 读取并保存新账号，然后删除临时目录和临时钥匙串项。CLI 当前的登录不会被改动。
 3. **切换账号**：先把当前账号的最新凭据（CLI 可能刚刷新过 token）存回账号库，确认目标账号的登录仍然有效，再把它的凭据写回 CLI 的位置。之后**新开**的 CLI 会话即使用新账号；已经在运行的会话需要重启。
 4. 非当前账号的 token 过期时，cc-bar 会自动刷新并保存，所以长时间不用的账号也能正常查看额度、随时切换。
+
+### Codex 的工作区（个人 Plus + Business 等）
+
+同一个 ChatGPT 登录可以属于多个工作区，**每个工作区的额度是独立的**，Codex 只使用当前选中的那个工作区（`auth.json` 里的 `tokens.account_id`），**用完了也不会自动改用另一个工作区**。
+
+- cc-bar 会列出该登录可访问的所有工作区（`/backend-api/wham/accounts/check`），分别显示额度。
+- 切换工作区与 Codex 官方的实现一致：用当前 access token 换取目标工作区的 access token（`/backend-api/accounts/switch-workspace-token`），写入 `tokens.account_id`，refresh token 保持不变，所以不需要重新登录，也不会影响登录本身。新开的 Codex 会话即使用新工作区。
+- 需要 SSO 单独登录的企业工作区无法直接切换，会标注出来。
+- 注意：不同工作区可用的模型可能不同（管理员可以限制）；切换后如果 Codex 报 `model_not_in_accessible_catalog`，换一个模型即可。
 
 ### 关于 logout
 

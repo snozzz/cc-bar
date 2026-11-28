@@ -125,9 +125,31 @@ public struct UsageSnapshot: Hashable, Sendable {
 }
 
 /// 某个账号的当前状态
+/// 同一个登录下可访问的工作区（例如 ChatGPT 的个人 Plus 与 Business 工作区），额度彼此独立
+public struct Workspace: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var name: String?
+    public var plan: String?
+    public var personal: Bool
+    /// 能否用当前登录直接切换（不能的需要单独登录，例如强制 SSO 的企业工作区）
+    public var switchable: Bool
+
+    public init(id: String, name: String?, plan: String?, personal: Bool, switchable: Bool) {
+        self.id = id
+        self.name = name
+        self.plan = plan
+        self.personal = personal
+        self.switchable = switchable
+    }
+
+    public var title: String { personal ? "个人" : (name?.isEmpty == false ? name! : "工作区") }
+}
+
+/// 一行账号额度。支持工作区的服务（Codex）会为同一登录的每个工作区各生成一行
 public struct AccountUsage: Identifiable, Sendable {
-    public var id: String { account.id }
+    public var id: String { workspace.map { "\(account.id)#\($0.id)" } ?? account.id }
     public var account: SavedAccount
+    public var workspace: Workspace?
     public var isActive: Bool
     public var snapshot: UsageSnapshot?
     public var error: String?
@@ -135,13 +157,22 @@ public struct AccountUsage: Identifiable, Sendable {
     public var needsRelogin: Bool
     public var updatedAt: Date?
 
-    public init(account: SavedAccount, isActive: Bool, snapshot: UsageSnapshot? = nil,
+    public init(account: SavedAccount, workspace: Workspace? = nil, isActive: Bool, snapshot: UsageSnapshot? = nil,
                 error: String? = nil, needsRelogin: Bool = false, updatedAt: Date? = nil) {
         self.account = account
+        self.workspace = workspace
         self.isActive = isActive
         self.snapshot = snapshot
         self.error = error
         self.needsRelogin = needsRelogin
         self.updatedAt = updatedAt
     }
+}
+
+public extension AccountUsage {
+    /// 显示用的套餐：优先取本次查询结果，其次工作区、账号
+    var plan: String? { snapshot?.plan ?? workspace?.plan ?? account.plan }
+
+    /// 该登录有多个工作区时，区分各行的副标题
+    var workspaceTitle: String? { workspace?.title }
 }

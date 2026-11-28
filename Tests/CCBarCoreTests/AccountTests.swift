@@ -166,7 +166,7 @@ final class IsolatedLoginTests: XCTestCase {
         XCTAssertEqual(J.string(fake.live?.json["token"]), "t2")
 
         let usage = await manager.fetchUsage(a, liveCredential: nil)
-        XCTAssertTrue(usage.needsRelogin)
+        XCTAssertEqual(usage.map(\.needsRelogin), [true])
     }
 
     func testSweepRemovesStaleLoginDirs() throws {
@@ -259,5 +259,154 @@ final class SafetyTests: XCTestCase {
         try Paths.atomicWrite(Data("new".utf8), to: link)
         XCTAssertEqual(try String(contentsOf: real, encoding: .utf8), "new")
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), real.path)
+    }
+}
+
+/// 工作区：同一登录（同一 refresh token）可在个人 / Business 工作区间切换
+final class FakeWorkspaceProvider: WorkspaceProvider, @unchecked Sendable {
+    let id = ProviderID.codex
+    var live: Credential?
+    var identityOf: (Credential) -> String = { J.string($0.json["email"]) ?? "?" }
+    func readLive() -> Credential? { live }
+    func identify(_ c: Credential) async throws -> AccountIdentity {
+        AccountIdentity(identity: identityOf(c), email: J.string(c.json["email"]), plan: nil)
+    }
+    func fetchUsage(_ c: Credential, isLive: Bool) async throws -> (UsageSnapshot, Credential?) {
+        try await fetchUsage(c, isLive: isLive, workspace: selectedWorkspace(c) ?? "p")
+    }
+    func activate(_ c: Credential) throws { live = c }
+    func fingerprint(_ c: Credential) -> String { J.string(c.json["token"]) ?? "" }
+    func workspaces(for c: Credential) async throws -> [Workspace] {
+        [Workspace(id: "p", name: nil, plan: "Plus", personal: true, switchable: true),
+         Workspace(id: "b", name: "Acme", plan: "Business", personal: false, switchable: true)]
+    }
+    func selectedWorkspace(_ c: Credential) -> String? { J.string(c.json["ws"]) }
+    func fetchUsage(_ c: Credential, isLive: Bool, workspace: String) async throws -> (UsageSnapshot, Credential?) {
+        let used: Double = workspace == "p" ? 100 : 5
+        return (UsageSnapshot(sections: [UsageSection(id: "x", windows: [RateWindow(id: "5h", title: "5 小时", usedPercent: used)])],
+                              plan: workspace == "p" ? "Plus" : "Business"), nil)
+    }
+    func credential(_ c: Credential, selecting workspace: String) async throws -> Credential {
+        var json = c.json
+        json["ws"] = workspace
+        return Credential(json: json)!
+    }
+}
+
+final class WorkspaceTests: XCTestCase {
+    var store: AccountStore!
+    var fake: FakeWorkspaceProvider!
+    var manager: AccountManager!
+    var file: URL!
+
+    override func setUp() {
+        file = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-test-\(UUID().uuidString).json")
+        store = AccountStore(file: file)
+        fake = FakeWorkspaceProvider()
+        manager = AccountManager(store: store, providers: [fake])
+    }
+
+    override func tearDown() {
+        for a in store.all() { store.remove(a) }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    func cred(_ ws: String, token: String = "rt1") -> Credential {
+        Credential(json: ["email": "me@x.com", "token": token, "ws": ws])!
+    }
+
+    func testOneRowPerWorkspace() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("p")
+        let live = await manager.syncLive(.codex)
+        let rows = await manager.fetchUsage(live.account!, liveCredential: live.credential)
+        XCTAssertEqual(rows.map { $0.workspace?.id }, ["p", "b"])
+        XCTAssertEqual(rows.map(\.isActive), [true, false])
+        XCTAssertEqual(rows.map(\.plan), ["Plus", "Business"])
+        XCTAssertEqual(Set(rows.map(\.id)).count, 2)
+    }
+
+    /// 同一登录内切换工作区：不新增账号、refresh token 不变
+    func testSwitchWorkspaceWithinLogin() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("p")
+        let account = await manager.syncLive(.codex).account!
+        try await manager.switchTo(account, workspace: "b")
+        XCTAssertEqual(J.string(fake.live?.json["ws"]), "b")
+        XCTAssertEqual(J.string(fake.live?.json["token"]), "rt1")
+        await manager.syncLive(.codex)
+        XCTAssertEqual(store.all(.codex).count, 1, "切换工作区后仍是同一个账号")
+        XCTAssertEqual(J.string(store.secret(for: account)?.json["ws"]), "b")
+    }
+
+    /// 切换到另一个登录的指定工作区
+    func testSwitchToOtherLoginWorkspace() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("p")
+        let me = await manager.syncLive(.codex).account!
+        fake.live = Credential(json: ["email": "other@x.com", "token": "rt9", "ws": "p"])!
+        await manager.syncLive(.codex)
+        try await manager.switchTo(me, workspace: "b")
+        XCTAssertEqual(J.string(fake.live?.json["email"]), "me@x.com")
+        XCTAssertEqual(J.string(fake.live?.json["ws"]), "b")
+    }
+
+    /// 旧版本保存的「用户ID:工作区ID」身份自动迁移到「用户ID」，不产生重复账号
+    func testLegacyIdentityMigrates() async throws {
+        try skipWithoutKeychain()
+        let legacy = SavedAccount(provider: .codex, identity: "me@x.com:ws-old", email: "me@x.com", label: "主号", plan: "Plus")
+        store.upsert(legacy)
+        try store.setSecret(cred("p", token: "old"), for: legacy)
+        fake.live = cred("p", token: "rt2")
+        let synced = await manager.syncLive(.codex).account
+        XCTAssertEqual(synced?.id, legacy.id)
+        XCTAssertEqual(store.all(.codex).count, 1)
+        XCTAssertEqual(store.account(id: legacy.id)?.identity, "me@x.com")
+        XCTAssertEqual(store.account(id: legacy.id)?.label, "主号")
+        XCTAssertEqual(J.string(store.secret(for: legacy)?.json["token"]), "rt2")
+    }
+}
+
+final class CodexWorkspaceParsingTests: XCTestCase {
+    func jwt(_ claims: [String: Any]) -> String {
+        let body = try! JSONSerialization.data(withJSONObject: claims).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        return "e30.\(body).sig"
+    }
+
+    func testParseWorkspaces() {
+        let json: [String: Any] = [
+            "account_ordering": ["b", "p"],
+            "accounts": [
+                ["id": "p", "structure": "personal", "plan_type": "plus", "can_access_with_session": true, "is_deactivated": false],
+                ["id": "b", "structure": "workspace", "plan_type": "team", "name": "Acme", "can_access_with_session": true],
+                ["id": "x", "structure": "workspace", "plan_type": "team", "is_deactivated": true],
+                ["id": "s", "structure": "workspace", "plan_type": "enterprise", "can_access_with_session": false],
+            ],
+        ]
+        let list = CodexProvider.parseWorkspaces(json)
+        XCTAssertEqual(list.map(\.id), ["b", "p", "s"])
+        XCTAssertEqual(list[0].plan, "Business")
+        XCTAssertEqual(list[0].title, "Acme")
+        XCTAssertEqual(list[1].title, "个人")
+        XCTAssertFalse(list[2].switchable)
+    }
+
+    /// Codex 身份只取用户 ID：切换工作区（account_id 变化）后仍是同一账号
+    func testIdentityIgnoresWorkspace() async throws {
+        let codex = CodexProvider()
+        func cred(account: String) -> Credential {
+            let auth: [String: Any] = ["chatgpt_user_id": "user-1", "chatgpt_account_id": "p", "chatgpt_plan_type": "plus"]
+            return Credential(json: ["tokens": [
+                "id_token": jwt(["email": "me@x.com", "https://api.openai.com/auth": auth]),
+                "access_token": jwt(["https://api.openai.com/auth": auth]),
+                "refresh_token": "r", "account_id": account,
+            ]])!
+        }
+        let a = try await codex.identify(cred(account: "p"))
+        let b = try await codex.identify(cred(account: "b"))
+        XCTAssertEqual(a.identity, "user-1")
+        XCTAssertEqual(a.identity, b.identity)
+        XCTAssertEqual(codex.selectedWorkspace(cred(account: "b")), "b")
     }
 }

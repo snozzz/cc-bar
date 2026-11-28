@@ -13,9 +13,11 @@ enum DemoData {
             SavedAccount(provider: p, identity: email, email: email, label: label, plan: plan,
                          addedAt: now.addingTimeInterval(-86400 * 20))
         }
-        func usage(_ a: SavedAccount, active: Bool, _ sections: [UsageSection], notes: [String] = []) -> AccountUsage {
-            AccountUsage(account: a, isActive: active,
-                         snapshot: UsageSnapshot(sections: sections, plan: a.plan, email: a.email, notes: notes), updatedAt: now)
+        func usage(_ a: SavedAccount, active: Bool, workspace: Workspace? = nil, _ sections: [UsageSection],
+                   notes: [String] = []) -> AccountUsage {
+            AccountUsage(account: a, workspace: workspace, isActive: active,
+                         snapshot: UsageSnapshot(sections: sections, plan: workspace?.plan ?? a.plan, email: a.email, notes: notes),
+                         updatedAt: now)
         }
 
         state.states[.claude] = ProviderState(accounts: [
@@ -34,12 +36,18 @@ enum DemoData {
             ("claude-opus-5-5", 0.72), ("claude-sonnet-5-5", 0.2), ("claude-haiku-5-5", 0.08),
         ]))
 
+        let codexMe = account(.codex, "me@example.com", "Plus")
         state.states[.codex] = ProviderState(accounts: [
-            usage(account(.codex, "me@example.com", "Pro"), active: true, [UsageSection(id: "x", windows: [
-                w("p", "5 小时", 17, hours: 3.1, window: 5 * 3600), w("s", "本周", 36, hours: 90, window: 7 * 86400),
-            ])], notes: ["Credits 余额：120.00"]),
-            usage(account(.codex, "team@example.com", "Team", label: "团队"), active: false, [UsageSection(id: "x", windows: [
-                w("p", "5 小时", 0, hours: 5, window: 5 * 3600), w("s", "本周", 12, hours: 140, window: 7 * 86400),
+            usage(codexMe, active: true, workspace: Workspace(id: "p", name: nil, plan: "Plus", personal: true, switchable: true),
+                  [UsageSection(id: "x", windows: [
+                      w("p", "5 小时", 17, hours: 3.1, window: 5 * 3600), w("s", "本周", 36, hours: 90, window: 7 * 86400),
+                  ])], notes: ["Credits 余额：120.00"]),
+            usage(codexMe, active: false, workspace: Workspace(id: "b", name: "Acme 工作区", plan: "Business", personal: false, switchable: true),
+                  [UsageSection(id: "x", windows: [
+                      w("p", "5 小时", 0, hours: 5, window: 5 * 3600), w("s", "本周", 12, hours: 140, window: 7 * 86400),
+                  ])]),
+            usage(account(.codex, "side@example.com", "Plus"), active: false, [UsageSection(id: "x", windows: [
+                w("p", "5 小时", 64, hours: 1.5, window: 5 * 3600), w("s", "本周", 48, hours: 60, window: 7 * 86400),
             ])]),
         ], loaded: true, lastRefresh: now, cost: cost(seed: 7, scale: 9, models: [
             ("gpt-6.2-sol", 0.8), ("gpt-6.1-terra", 0.2),

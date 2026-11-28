@@ -29,9 +29,11 @@ final class Notifier {
             for usage in state.accounts {
                 guard let snap = usage.snapshot else { continue }
                 for window in snap.primaryWindows {
-                    let base = "\(provider.rawValue)|\(usage.account.identity)|\(window.id)"
+                    let workspaceKey = usage.workspace.map { "#\($0.id)" } ?? ""
+                    let base = "\(provider.rawValue)|\(usage.account.identity)\(workspaceKey)|\(window.id)"
                     let used = window.usedPercent
-                    let name = "\(provider.shortName) · \(usage.account.displayName)"
+                    let workspaceName = usage.workspace.map { "（\($0.plan ?? $0.title)）" } ?? ""
+                    let name = "\(provider.shortName) · \(usage.account.displayName)\(workspaceName)"
                     let resetText = window.resetsAt.map { "，\(Format.countdown(to: $0))（\(Format.clock($0))）" } ?? ""
 
                     // 窗口重置

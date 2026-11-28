@@ -53,7 +53,8 @@ final class LiveSwitchTests: XCTestCase {
         try await manager.switchTo(other)
         let afterSwitch = await manager.syncLive(.antigravity)
         XCTAssertEqual(afterSwitch.account?.id, other.id)
-        let usage = await manager.fetchUsage(other, liveCredential: afterSwitch.credential)
+        let rows = await manager.fetchUsage(other, liveCredential: afterSwitch.credential)
+        let usage = try XCTUnwrap(rows.first)
         XCTAssertNil(usage.error)
         XCTAssertNotNil(usage.snapshot)
         print("switched to \(other.email ?? "?"): \(usage.snapshot?.primaryWindows.map { "\($0.title) \(Int($0.usedPercent))%" } ?? [])")
@@ -70,5 +71,26 @@ final class LiveSwitchTests: XCTestCase {
         }
         XCTAssertEqual(J.string((decode(restored)?["token"] as? [String: Any])?["refresh_token"]),
                        J.string((decode(original)?["token"] as? [String: Any])?["refresh_token"]))
+    }
+}
+
+/// 在 CODEX_HOME 指向的（临时副本）目录里实际切换 Codex 工作区。需 CCBAR_LIVE_CODEX_WS=1，且 CODEX_HOME 不能是 ~/.codex
+final class LiveCodexWorkspaceTests: XCTestCase {
+    func testSwitchWorkspaceInCopy() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["CCBAR_LIVE_CODEX_WS"] == "1", "live tests disabled")
+        let home = try XCTUnwrap(ProcessInfo.processInfo.environment["CODEX_HOME"])
+        XCTAssertFalse(home.hasSuffix("/.codex"), "只能在副本上运行")
+        let codex = CodexProvider()
+        let live = try XCTUnwrap(codex.readLive())
+        let list = try await codex.workspaces(for: live)
+        print("workspaces:", list.map { "\($0.title) \($0.plan ?? "-") switchable=\($0.switchable)" })
+        let target = try XCTUnwrap(list.first { $0.id != codex.selectedWorkspace(live) && $0.switchable })
+        let switched = try await codex.credential(live, selecting: target.id)
+        XCTAssertEqual(codex.fingerprint(switched), codex.fingerprint(live), "refresh token 不变")
+        try codex.activate(switched)
+        let (snap, refreshed) = try await codex.fetchUsage(try XCTUnwrap(codex.readLive()), isLive: true)
+        XCTAssertNil(refreshed)
+        XCTAssertEqual(snap.plan, target.plan)
+        print("after switch: plan=\(snap.plan ?? "-") windows=\(snap.primaryWindows.map { "\($0.title) \(Int($0.usedPercent))%" })")
     }
 }

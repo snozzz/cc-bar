@@ -39,9 +39,17 @@ public final class AccountManager: @unchecked Sendable {
     @discardableResult
     public func save(_ credential: Credential, identity: AccountIdentity, provider id: ProviderID) async throws -> SavedAccount {
         let prepared = await prepare(credential, identity: identity, provider: id)
-        var account = store.find(provider: id, identity: identity.identity)
+        var migrated = false
+        var existing = store.find(provider: id, identity: identity.identity)
+        // 旧版本 Codex 身份为「用户ID:工作区ID」，现在只用用户ID：沿用原条目，避免出现两份相同的 refresh token
+        if existing == nil, let legacy = store.all(id).first(where: { $0.identity.hasPrefix(identity.identity + ":") }) {
+            existing = legacy
+            existing?.identity = identity.identity
+            migrated = true
+        }
+        var account = existing
             ?? SavedAccount(provider: id, identity: identity.identity, email: identity.email, plan: identity.plan)
-        var changed = store.account(id: account.id) == nil
+        var changed = migrated || store.account(id: account.id) == nil
         if let email = identity.email, account.email != email { account.email = email; changed = true }
         if let plan = identity.plan, account.plan != plan { account.plan = plan; changed = true }
         if store.secret(for: account) != prepared {
@@ -66,11 +74,22 @@ public final class AccountManager: @unchecked Sendable {
         return credential
     }
 
-    /// 切换到指定账号
-    public func switchTo(_ account: SavedAccount) async throws {
+    /// 切换到指定账号（可指定工作区；同一登录内切换工作区不需要重新登录）
+    public func switchTo(_ account: SavedAccount, workspace: String? = nil) async throws {
         let p = provider(account.provider)
         let current = await syncLive(account.provider)   // 先保存当前账号的最新凭据
-        if current.account?.id == account.id { return }
+        if current.account?.id == account.id {
+            guard let workspace, let wp = p as? WorkspaceProvider, let live = current.credential,
+                  wp.selectedWorkspace(live) != workspace else { return }
+            let switched = try await wp.credential(live, selecting: workspace)
+            // 换取期间 CLI 若刚好刷新了 token，不能用旧的 refresh token 覆盖它
+            guard let now = p.readLive(), p.fingerprint(now) == p.fingerprint(live) else {
+                throw ProviderError.unsupported("\(account.provider.displayName) 刚刚刷新了登录，请再试一次")
+            }
+            try p.activate(switched)
+            try? store.setSecret(switched, for: account)
+            return
+        }
         // 当前登录的账号没能识别保存（例如断网）时，若它也不是已保存账号的同一份凭据，则拒绝切换，避免把它覆盖丢失
         if let live = current.credential, current.account == nil {
             let fp = p.fingerprint(live)
@@ -95,28 +114,71 @@ public final class AccountManager: @unchecked Sendable {
             if ProviderError.isLoginExpired(error) { throw error }
             // 网络问题等：不影响切换
         }
+        if let workspace, let wp = p as? WorkspaceProvider {
+            secret = try await wp.credential(secret, selecting: workspace)
+            try? store.setSecret(secret, for: account)
+        }
         try p.activate(secret)
     }
 
-    /// 查询某个账号的额度，自动持久化刷新后的 token
-    public func fetchUsage(_ account: SavedAccount, liveCredential: Credential?) async -> AccountUsage {
-        let isActive = liveCredential != nil
-        guard let cred = liveCredential ?? store.secret(for: account) else {
-            return AccountUsage(account: account, isActive: isActive, error: "缺少凭据")
+    /// 查询某个账号的额度，自动持久化刷新后的 token。
+    /// 支持工作区的服务会为该登录的每个工作区各返回一行（当前选中的工作区排在服务端给出的位置）
+    public func fetchUsage(_ account: SavedAccount, liveCredential: Credential?) async -> [AccountUsage] {
+        let isLive = liveCredential != nil
+        guard var cred = liveCredential ?? store.secret(for: account) else {
+            return [AccountUsage(account: account, isActive: isLive, error: "缺少凭据")]
         }
+        let p = provider(account.provider)
+        var updated = account
+        let primary: AccountUsage
         do {
-            let (snapshot, refreshed) = try await provider(account.provider).fetchUsage(cred, isLive: isActive)
-            var updated = account
-            if let refreshed { try? store.setSecret(refreshed, for: account) }
+            let (snapshot, refreshed) = try await p.fetchUsage(cred, isLive: isLive)
+            if let refreshed {
+                try? store.setSecret(refreshed, for: account)
+                cred = refreshed
+            }
             if let plan = snapshot.plan, updated.plan != plan {
                 updated.plan = plan
                 store.upsert(updated)
             }
-            return AccountUsage(account: updated, isActive: isActive, snapshot: snapshot, updatedAt: Date())
+            primary = AccountUsage(account: updated, isActive: isLive, snapshot: snapshot, updatedAt: Date())
         } catch {
-            return AccountUsage(account: account, isActive: isActive, error: error.localizedDescription,
-                                needsRelogin: ProviderError.isLoginExpired(error), updatedAt: Date())
+            return [AccountUsage(account: account, isActive: isLive, error: error.localizedDescription,
+                                 needsRelogin: ProviderError.isLoginExpired(error), updatedAt: Date())]
         }
+
+        guard let wp = p as? WorkspaceProvider, let list = try? await wp.workspaces(for: cred), list.count > 1 else {
+            return [primary]
+        }
+        let selected = wp.selectedWorkspace(cred)
+        let others = await withTaskGroup(of: AccountUsage.self) { group in
+            for ws in list where ws.id != selected {
+                group.addTask { [cred] in
+                    do {
+                        let (snapshot, _) = try await wp.fetchUsage(cred, isLive: false, workspace: ws.id)
+                        return AccountUsage(account: updated, workspace: ws, isActive: false, snapshot: snapshot, updatedAt: Date())
+                    } catch {
+                        let message = ws.switchable ? error.localizedDescription : "该工作区需要单独登录（SSO）"
+                        return AccountUsage(account: updated, workspace: ws, isActive: false, error: message, updatedAt: Date())
+                    }
+                }
+            }
+            var out: [String: AccountUsage] = [:]
+            for await usage in group { out[usage.workspace?.id ?? ""] = usage }
+            return out
+        }
+        var rows: [AccountUsage] = []
+        for ws in list {
+            if ws.id == selected {
+                var row = primary
+                row.workspace = ws
+                rows.append(row)
+            } else if let row = others[ws.id] {
+                rows.append(row)
+            }
+        }
+        if selected == nil || !list.contains(where: { $0.id == selected }) { rows.insert(primary, at: 0) }
+        return rows
     }
 
     public func remove(_ account: SavedAccount) { store.remove(account) }

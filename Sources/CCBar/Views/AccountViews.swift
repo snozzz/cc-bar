@@ -136,7 +136,17 @@ struct ManageAccountsView: View {
     @State private var confirmDelete: String?
 
     var body: some View {
-        let accounts = state.states[provider]?.accounts ?? []
+        // 同一登录的多个工作区只算一个账号
+        let rows = state.states[provider]?.accounts ?? []
+        let accounts: [AccountUsage] = rows.reduce(into: []) { out, u in
+            if let i = out.firstIndex(where: { $0.account.id == u.account.id }) {
+                if u.isActive { out[i].isActive = true }
+            } else {
+                var first = u
+                first.workspace = nil
+                out.append(first)
+            }
+        }
         VStack(alignment: .leading, spacing: 10) {
             if accounts.isEmpty {
                 Text("还没有保存的账号").font(.system(size: 12)).foregroundStyle(.secondary)
