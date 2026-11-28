@@ -37,6 +37,8 @@ final class AppSettings: ObservableObject {
     @Published var refreshMinutes: Int { didSet { defaults.set(refreshMinutes, forKey: "refreshMinutes") } }
     @Published var menuBarMode: MenuBarMode { didSet { defaults.set(menuBarMode.rawValue, forKey: "menuBarMode") } }
     @Published var menuBarStyle: MenuBarStyle { didSet { defaults.set(menuBarStyle.rawValue, forKey: "menuBarStyle") } }
+    /// 图标被挡住时启动不再自动弹窗
+    @Published var hiddenIconHintDismissed: Bool { didSet { defaults.set(hiddenIconHintDismissed, forKey: "hiddenIconHintDismissed") } }
     @Published var enabledProviders: [ProviderID] {
         didSet { defaults.set(enabledProviders.map(\.rawValue), forKey: "enabledProviders") }
     }
@@ -51,6 +53,7 @@ final class AppSettings: ObservableObject {
         refreshMinutes = Self.refreshOptions.contains(m) ? m : 5
         menuBarMode = MenuBarMode(rawValue: defaults.string(forKey: "menuBarMode") ?? "") ?? .auto
         menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .barsAndPercent
+        hiddenIconHintDismissed = defaults.bool(forKey: "hiddenIconHintDismissed")
         let enabled = (defaults.array(forKey: "enabledProviders") as? [String])?.compactMap(ProviderID.init(rawValue:))
         enabledProviders = enabled ?? ProviderID.allCases
         notificationsEnabled = defaults.object(forKey: "notifications") as? Bool ?? true

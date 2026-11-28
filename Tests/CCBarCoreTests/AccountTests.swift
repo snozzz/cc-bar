@@ -11,11 +11,23 @@ final class FakeProvider: UsageProvider, @unchecked Sendable {
         let email = J.string(c.json["email"]) ?? "?"
         return AccountIdentity(identity: email, email: email, plan: "Pro")
     }
+    /// 这些 token 已被服务端吊销
+    var revoked: Set<String> = []
     func fetchUsage(_ c: Credential, isLive: Bool) async throws -> (UsageSnapshot, Credential?) {
-        (UsageSnapshot(sections: [UsageSection(id: "x", windows: [RateWindow(id: "w", title: "5 小时", usedPercent: 10)])]), nil)
+        if revoked.contains(J.string(c.json["token"]) ?? "") { throw ProviderError.loginExpired("revoked") }
+        return (UsageSnapshot(sections: [UsageSection(id: "x", windows: [RateWindow(id: "w", title: "5 小时", usedPercent: 10)])]), nil)
     }
     func activate(_ c: Credential) throws { live = c }
     func fingerprint(_ c: Credential) -> String { J.string(c.json["token"]) ?? "" }
+
+    // 隔离登录：登录结果写在 dir/cred.json
+    func isolatedLoginCommand(dir: URL) -> (env: [String: String], command: String)? {
+        (["FAKE_HOME": dir.path], "fake login")
+    }
+    func readIsolated(dir: URL) -> Credential? {
+        (try? Data(contentsOf: dir.appendingPathComponent("cred.json"))).flatMap { $0.jsonObject() }.flatMap(Credential.init(json:))
+    }
+    func cleanupIsolated(dir: URL) { try? FileManager.default.removeItem(at: dir) }
 }
 
 final class AccountTests: XCTestCase {
@@ -65,6 +77,137 @@ final class AccountTests: XCTestCase {
         // 元数据持久化
         let reloaded = AccountStore(file: file)
         XCTAssertEqual(reloaded.all(.codex).map(\.email), ["a@x.com", "b@x.com"])
+    }
+}
+
+final class IsolatedLoginTests: XCTestCase {
+    var store: AccountStore!
+    var fake: FakeProvider!
+    var manager: AccountManager!
+    var file: URL!
+
+    override func setUp() {
+        file = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-test-\(UUID().uuidString).json")
+        store = AccountStore(file: file)
+        fake = FakeProvider(.codex)
+        manager = AccountManager(store: store, providers: [fake])
+    }
+
+    override func tearDown() {
+        for a in store.all() { store.remove(a) }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    func cred(_ email: String, _ token: String) -> Credential { Credential(json: ["email": email, "token": token])! }
+
+    func write(_ c: Credential, to login: AccountManager.IsolatedLogin) throws {
+        try JSONSerialization.data(withJSONObject: c.json).write(to: login.dir.appendingPathComponent("cred.json"))
+    }
+
+    /// 新增账号在独立目录里登录，CLI 当前账号保持不变
+    func testAddAccountDoesNotTouchLiveLogin() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("a@x.com", "t1")
+        await manager.syncLive(.codex)
+
+        let login = try manager.beginIsolatedLogin(.codex)
+        let script = try String(contentsOf: login.script, encoding: .utf8)
+        XCTAssertTrue(script.contains("export FAKE_HOME='\(login.dir.path)'"))
+        XCTAssertTrue(script.contains("fake login"))
+
+        let pending = try await manager.collectIsolatedLogin(login)
+        XCTAssertNil(pending, "尚未登录完成")
+
+        try write(cred("b@x.com", "t2"), to: login)
+        let added = try await manager.collectIsolatedLogin(login)
+        XCTAssertEqual(added?.email, "b@x.com")
+        XCTAssertEqual(J.string(fake.live?.json["email"]), "a@x.com", "CLI 当前账号不应改变")
+        XCTAssertEqual(store.all(.codex).count, 2)
+
+        manager.finishIsolatedLogin(login)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: login.dir.path))
+    }
+
+    /// 登录已失效的账号重新登录后更新原条目（备注名保留）
+    func testReloginUpdatesExistingAccount() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("a@x.com", "t1")
+        await manager.syncLive(.codex)
+        let a = store.find(provider: .codex, identity: "a@x.com")!
+        manager.rename(a, to: "主号")
+        fake.live = cred("b@x.com", "t2")   // CLI 换成了 b
+
+        let login = try manager.beginIsolatedLogin(.codex)
+        defer { manager.finishIsolatedLogin(login) }
+        try write(cred("a@x.com", "t9"), to: login)
+        let updated = try await manager.collectIsolatedLogin(login)
+        XCTAssertEqual(updated?.id, a.id)
+        XCTAssertEqual(store.account(id: a.id)?.label, "主号")
+        XCTAssertEqual(J.string(store.secret(for: a)?.json["token"]), "t9")
+        XCTAssertEqual(J.string(fake.live?.json["email"]), "b@x.com")
+    }
+
+    /// 切换到已被吊销的账号时拒绝，CLI 保持原样
+    func testSwitchRefusesRevokedAccount() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("a@x.com", "t1")
+        await manager.syncLive(.codex)
+        fake.live = cred("b@x.com", "t2")
+        await manager.syncLive(.codex)
+        fake.revoked = ["t1"]   // a 在 CLI 里 logout 过
+
+        let a = store.find(provider: .codex, identity: "a@x.com")!
+        do {
+            try await manager.switchTo(a)
+            XCTFail("应拒绝切换")
+        } catch {
+            XCTAssertTrue(ProviderError.isLoginExpired(error))
+        }
+        XCTAssertEqual(J.string(fake.live?.json["token"]), "t2")
+
+        let usage = await manager.fetchUsage(a, liveCredential: nil)
+        XCTAssertTrue(usage.needsRelogin)
+    }
+
+    func testSweepRemovesStaleLoginDirs() throws {
+        let login = try manager.beginIsolatedLogin(.codex)
+        manager.sweepStaleLogins(olderThan: 3600)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: login.dir.path), "新的登录目录不应被清理")
+        manager.sweepStaleLogins(olderThan: -1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: login.dir.path))
+    }
+}
+
+final class LoginErrorTests: XCTestCase {
+    func testClassifyRefresh() {
+        XCTAssertTrue(ProviderError.isLoginExpired(ProviderError.classifyRefresh(HTTPError.status(400, "{\"error\":\"invalid_grant\"}"))))
+        XCTAssertTrue(ProviderError.isLoginExpired(ProviderError.classifyRefresh(HTTPError.status(401, ""))))
+        XCTAssertFalse(ProviderError.isLoginExpired(ProviderError.classifyRefresh(HTTPError.status(429, ""))))
+        XCTAssertFalse(ProviderError.isLoginExpired(ProviderError.classifyRefresh(HTTPError.status(503, ""))))
+        XCTAssertFalse(ProviderError.isLoginExpired(ProviderError.classifyRefresh(URLError(.notConnectedToInternet))))
+    }
+
+    /// 与 Claude Code 的规则一致：`Claude Code-credentials-` + sha256(目录) 前 8 位
+    func testClaudeIsolatedKeychainService() {
+        XCTAssertEqual(ClaudeProvider.isolatedService(dir: URL(fileURLWithPath: "/tmp/cc-bar-test")),
+                       "Claude Code-credentials-d695a1e6")
+    }
+
+    func testCodexIsolatedLogin() throws {
+        let codex = CodexProvider()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-codex-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cmd = codex.isolatedLoginCommand(dir: dir)
+        XCTAssertEqual(cmd?.env["CODEX_HOME"], dir.path)
+        XCTAssertNil(codex.readIsolated(dir: dir))
+        let auth: [String: Any] = ["tokens": ["access_token": "a", "refresh_token": "r", "id_token": "i"]]
+        try JSONSerialization.data(withJSONObject: auth).write(to: dir.appendingPathComponent("auth.json"))
+        XCTAssertEqual(J.string(J.dict(codex.readIsolated(dir: dir)?.json["tokens"])?["refresh_token"]), "r")
+    }
+
+    func testShellQuote() {
+        XCTAssertEqual(AccountManager.shellQuote("/a b/it's"), "'/a b/it'\\''s'")
     }
 }
 

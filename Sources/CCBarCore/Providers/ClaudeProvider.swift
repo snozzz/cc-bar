@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Claude Code（claude.ai 订阅）
@@ -90,6 +91,41 @@ public final class ClaudeProvider: UsageProvider, @unchecked Sendable {
 
     public func fingerprint(_ credential: Credential) -> String {
         J.string(J.dict(credential.json["claudeAiOauth"])?["refreshToken"]) ?? ""
+    }
+
+    // MARK: - 隔离登录
+
+    /// 设置了 `CLAUDE_SECURESTORAGE_CONFIG_DIR` 时，Claude Code 把凭据存到
+    /// `Claude Code-credentials-<sha256(目录) 前 8 位>`，与默认登录完全分开
+    static func isolatedService(dir: URL) -> String {
+        let digest = SHA256.hash(data: Data(dir.path.precomposedStringWithCanonicalMapping.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(keychainService)-\(hex.prefix(8))"
+    }
+
+    public func isolatedLoginCommand(dir: URL) -> (env: [String: String], command: String)? {
+        (["CLAUDE_CONFIG_DIR": dir.path, "CLAUDE_SECURESTORAGE_CONFIG_DIR": dir.path], "claude auth login")
+    }
+
+    public func readIsolated(dir: URL) -> Credential? {
+        var raw: [String: Any]?
+        if let text = Keychain.read(service: Self.isolatedService(dir: dir)) { raw = Data(text.utf8).jsonObject() }
+        if raw == nil, let data = try? Data(contentsOf: dir.appendingPathComponent(".credentials.json")) {
+            raw = data.jsonObject()
+        }
+        guard let oauth = J.dict(raw?["claudeAiOauth"]), J.string(oauth["refreshToken"]) != nil else { return nil }
+        var blob: [String: Any] = ["claudeAiOauth": oauth]
+        if let data = try? Data(contentsOf: dir.appendingPathComponent(".claude.json")),
+           let account = J.dict(data.jsonObject()?["oauthAccount"]) {
+            blob["oauthAccount"] = account
+        }
+        return Credential(json: blob)
+    }
+
+    public func cleanupIsolated(dir: URL) {
+        let service = Self.isolatedService(dir: dir)
+        if let account = Keychain.account(service: service) { Keychain.delete(service: service, account: account) }
+        try? FileManager.default.removeItem(at: dir)
     }
 
     // MARK: - 身份
@@ -204,7 +240,11 @@ public final class ClaudeProvider: UsageProvider, @unchecked Sendable {
             oauth = try await refresh(oauth: oauth, isLive: isLive)
             blob["claudeAiOauth"] = oauth
             refreshed = Credential(json: blob)
-            json = try await HTTP.json(Self.usageURL, headers: headers(token: J.string(oauth["accessToken"]) ?? ""))
+            do {
+                json = try await HTTP.json(Self.usageURL, headers: headers(token: J.string(oauth["accessToken"]) ?? ""))
+            } catch let error as HTTPError where error.statusCode == 401 {
+                throw ProviderError.loginExpired("刷新后仍返回 401")
+            }
         }
 
         var snapshot = Self.parseUsage(json)
@@ -244,7 +284,7 @@ public final class ClaudeProvider: UsageProvider, @unchecked Sendable {
                 lastError = error
             }
         }
-        throw ProviderError.refreshFailed(lastError.localizedDescription)
+        throw ProviderError.classifyRefresh(lastError)
     }
 
     static func parseUsage(_ json: [String: Any]) -> UsageSnapshot {

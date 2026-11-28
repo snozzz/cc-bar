@@ -4,6 +4,8 @@ import SwiftUI
 struct PopoverView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var settings: AppSettings
+    /// 作为独立窗口显示（菜单栏图标被挡住时）
+    var inWindow = false
     @State private var contentHeight: CGFloat = 300
 
     var body: some View {
@@ -11,6 +13,7 @@ struct PopoverView: View {
             switch state.route {
             case .main:
                 header
+                if inWindow && state.statusItemHidden { hiddenIconBanner }
                 tabs.padding(.horizontal, 14).padding(.bottom, 10)
                 Divider().opacity(0.5)
                 scrolling { ProviderDetailView(provider: state.selected) }
@@ -20,7 +23,9 @@ struct PopoverView: View {
                 Divider().opacity(0.5)
                 scrolling { SettingsView() }
             case .addAccount(let p):
-                SubpageHeader(title: "添加 \(p.displayName) 账号") { state.cancelLoginWatch() }
+                SubpageHeader(title: state.reloginAccount != nil ? "重新登录 \(p.displayName) 账号" : "添加 \(p.displayName) 账号") {
+                    state.cancelLoginWatch()
+                }
                 Divider().opacity(0.5)
                 scrolling { AddAccountView(provider: p) }
             case .manageAccounts(let p):
@@ -67,6 +72,34 @@ struct PopoverView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
+        .padding(.bottom, 10)
+    }
+
+    private var hiddenIconBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "menubar.rectangle").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("菜单栏放不下 cc-bar 的图标").font(.system(size: 11.5, weight: .semibold))
+                    Text("菜单栏图标太多时，系统会把多出来的藏到刘海后面。可以改用更窄的图标，或按住 ⌘ 把不常用的图标拖出菜单栏。之后再次打开 cc-bar（启动台 / 访达）也会显示这个窗口。")
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 8) {
+                if settings.menuBarStyle != .bars || settings.menuBarMode == .all {
+                    Button("改用紧凑图标") { state.useCompactIcon() }
+                        .buttonStyle(PillButtonStyle(color: .orange, filled: true))
+                }
+                Button(settings.hiddenIconHintDismissed ? "启动时不再弹出 ✓" : "启动时不再弹出") {
+                    settings.hiddenIconHintDismissed.toggle()
+                }
+                .buttonStyle(PillButtonStyle(color: .secondary))
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.1)))
+        .padding(.horizontal, 14)
         .padding(.bottom, 10)
     }
 

@@ -131,14 +131,17 @@ public struct AccountUsage: Identifiable, Sendable {
     public var isActive: Bool
     public var snapshot: UsageSnapshot?
     public var error: String?
+    /// 服务端已不认这份登录（例如在 CLI 里执行过 logout），需要重新登录
+    public var needsRelogin: Bool
     public var updatedAt: Date?
 
     public init(account: SavedAccount, isActive: Bool, snapshot: UsageSnapshot? = nil,
-                error: String? = nil, updatedAt: Date? = nil) {
+                error: String? = nil, needsRelogin: Bool = false, updatedAt: Date? = nil) {
         self.account = account
         self.isActive = isActive
         self.snapshot = snapshot
         self.error = error
+        self.needsRelogin = needsRelogin
         self.updatedAt = updatedAt
     }
 }

@@ -37,7 +37,19 @@ final class AppState: ObservableObject {
     @Published var switching: String?
     /// 正在等待终端登录完成的 Provider
     @Published var waitingLogin: ProviderID?
+    /// 正在「重新登录」的账号（登录已失效时）
+    @Published var reloginAccount: SavedAccount?
     @Published var oauthInProgress = false
+    /// 菜单栏图标被挤掉（刘海 / 菜单栏太满）而看不到
+    @Published var statusItemHidden = false
+    /// 改用紧凑图标后由菜单栏控制器重新检查可见性
+    var onCompactIcon: (() -> Void)?
+
+    func useCompactIcon() {
+        settings.menuBarStyle = .bars
+        if settings.menuBarMode == .all { settings.menuBarMode = .auto }
+        onCompactIcon?()
+    }
 
     private var timer: Timer?
     private var lastCostScan: [ProviderID: Date] = [:]
@@ -63,6 +75,8 @@ final class AppState: ObservableObject {
 
     func start() {
         scheduleTimer()
+        let manager = self.manager
+        Task.detached(priority: .utility) { manager.sweepStaleLogins() }
         Task {
             await refreshAll(force: true)
             await PricingStore.shared.refreshIfNeeded()
@@ -119,7 +133,7 @@ final class AppState: ObservableObject {
             if !isActive, !force, let prev = previous[account.id], prev.snapshot != nil,
                let at = inactiveFetchedAt[account.id], now.timeIntervalSince(at) < 600 {
                 kept.append(AccountUsage(account: account, isActive: false, snapshot: prev.snapshot,
-                                         error: prev.error, updatedAt: prev.updatedAt))
+                                         error: prev.error, needsRelogin: prev.needsRelogin, updatedAt: prev.updatedAt))
                 continue
             }
             toFetch.append((account, isActive ? live.credential : nil))
@@ -179,9 +193,29 @@ final class AppState: ObservableObject {
                 case .antigravity: hint = "新开的 agy 会话将使用该账号"
                 }
                 showToast("已切换到 \(account.displayName)，\(hint)")
+            } catch where ProviderError.isLoginExpired(error) {
+                markNeedsRelogin(account)
+                showToast("「\(account.displayName)」的登录已失效（可能在 CLI 里 logout 过），请点「重新登录」")
             } catch {
                 showToast("切换失败：\(error.localizedDescription)")
             }
+        }
+    }
+
+    private func markNeedsRelogin(_ account: SavedAccount) {
+        guard let i = states[account.provider]?.accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        states[account.provider]?.accounts[i].needsRelogin = true
+        states[account.provider]?.accounts[i].error = ProviderError.loginExpired("").localizedDescription
+    }
+
+    /// 登录已失效的账号：重新登录后自动更新到原来的条目
+    func relogin(_ account: SavedAccount) {
+        route = .addAccount(account.provider)
+        if account.provider == .antigravity {
+            reloginAccount = account
+            addAntigravityViaGoogle()
+        } else {
+            startTerminalLogin(account.provider, relogin: account)
         }
     }
 
@@ -199,48 +233,63 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 在终端里执行官方登录命令，并等待新账号出现
-    func startTerminalLogin(_ id: ProviderID) {
-        Task {
-            await manager.syncLive(id)   // 先确保当前账号已保存
-            do {
-                let url = try manager.openLoginInTerminal(id)
-                NSWorkspace.shared.open(url)
-                watchForNewLogin(id)
-            } catch {
-                showToast("无法打开终端：\(error.localizedDescription)")
-            }
+    /// 在终端里执行官方登录命令（隔离目录，不影响 CLI 当前账号），并等待新账号出现
+    func startTerminalLogin(_ id: ProviderID, relogin: SavedAccount? = nil) {
+        cancelLoginWatch()
+        do {
+            let login = try manager.beginIsolatedLogin(id)
+            NSWorkspace.shared.open(login.script)
+            watch(login, relogin: relogin)
+        } catch {
+            showToast("无法打开终端：\(error.localizedDescription)")
         }
     }
 
-    private func watchForNewLogin(_ id: ProviderID) {
-        loginWatch?.cancel()
-        waitingLogin = id
+    private func watch(_ login: AccountManager.IsolatedLogin, relogin: SavedAccount?) {
+        waitingLogin = login.provider
+        reloginAccount = relogin
         let manager = self.manager
-        let knownIDs = Set(manager.store.all(id).map(\.id))
+        let id = login.provider
+        let known = Set(manager.store.all(id).map(\.id))
         loginWatch = Task {
-            let before = await Task.detached { manager.liveFingerprint(id) }.value
-            defer { if waitingLogin == id { waitingLogin = nil } }
-            for _ in 0..<150 {   // 最多等 5 分钟
+            var failures = 0
+            for _ in 0..<300 {   // 最多等 10 分钟
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if Task.isCancelled { return }
-                let current = await Task.detached { manager.liveFingerprint(id) }.value
-                guard current != before else { continue }
-                await refresh(id)
-                if let new = states[id]?.active, !knownIDs.contains(new.id) {
-                    showToast("已添加 \(new.account.displayName)")
-                } else if let active = states[id]?.active {
-                    showToast("已重新登录 \(active.account.displayName)")
+                if Task.isCancelled { return }   // 取消时保留临时目录，由启动时的清理处理
+                let account: SavedAccount?
+                do {
+                    account = try await Task.detached { try await manager.collectIsolatedLogin(login) }.value
+                } catch {
+                    failures += 1
+                    if failures >= 5 {
+                        showToast("登录成功但无法识别账号：\(error.localizedDescription)")
+                        break
+                    }
+                    continue
+                }
+                guard let account else { continue }
+                inactiveFetchedAt[account.id] = nil
+                await refresh(id, force: true)
+                if let relogin, relogin.id != account.id {
+                    showToast("登录的是 \(account.displayName)，已作为新账号保存（「\(relogin.displayName)」仍需重新登录）")
+                } else if known.contains(account.id) {
+                    showToast("已重新登录 \(account.displayName)")
+                } else {
+                    showToast("已添加 \(account.displayName)，点「切换」即可使用")
                 }
                 route = .main
-                return
+                break
             }
+            await Task.detached { manager.finishIsolatedLogin(login) }.value
+            if waitingLogin == id { waitingLogin = nil; reloginAccount = nil }
         }
     }
 
     func cancelLoginWatch() {
         loginWatch?.cancel()
+        loginWatch = nil
         waitingLogin = nil
+        reloginAccount = nil
         oauthLogin?.cancel()
     }
 
@@ -251,11 +300,21 @@ final class AppState: ObservableObject {
         oauthLogin = login
         Task {
             defer { oauthInProgress = false; oauthLogin = nil }
+            let relogin = reloginAccount
             do {
+                let known = Set(manager.store.all(.antigravity).map(\.id))
                 let account = try await manager.addAntigravityViaOAuth(login) { NSWorkspace.shared.open($0) }
+                inactiveFetchedAt[account.id] = nil
                 await refresh(.antigravity, force: true)
                 route = .main
-                showToast("已添加 \(account.displayName)，点击「切换」即可在 agy 中使用")
+                reloginAccount = nil
+                if let relogin, relogin.id != account.id {
+                    showToast("登录的是 \(account.displayName)，已作为新账号保存（「\(relogin.displayName)」仍需重新登录）")
+                } else if known.contains(account.id) {
+                    showToast("已重新登录 \(account.displayName)")
+                } else {
+                    showToast("已添加 \(account.displayName)，点击「切换」即可在 agy 中使用")
+                }
             } catch GoogleOAuthLogin.LoginError.cancelled {
             } catch {
                 showToast(error.localizedDescription)

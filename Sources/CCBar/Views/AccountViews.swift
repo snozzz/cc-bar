@@ -8,11 +8,24 @@ struct AddAccountView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Card {
-                VStack(alignment: .leading, spacing: 10) {
-                    step(1, "当前账号已自动保存", done: true)
-                    step(2, provider == .antigravity ? "使用 Google 登录新账号" : "在终端中登录新账号（无需先退出旧账号）")
-                    step(3, "cc-bar 自动识别并保存，之后可一键切换")
+            if let account = state.reloginAccount, account.provider == provider {
+                Card {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(provider.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("重新登录 \(account.displayName)").font(.system(size: 12, weight: .semibold))
+                            Text("登录同一个账号后会自动更新原来的条目，备注名等保持不变")
+                                .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } else {
+                Card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        step(1, "不需要退出当前账号，它不会受影响", done: true)
+                        step(2, provider == .antigravity ? "使用 Google 登录新账号" : "在弹出的终端里登录新账号")
+                        step(3, "cc-bar 自动识别并保存，之后可一键切换")
+                    }
                 }
             }
 
@@ -35,20 +48,28 @@ struct AddAccountView: View {
                     Text(provider == .claude ? "claude auth login" : "codex login")
                         .font(.system(size: 12, design: .monospaced))
                     Spacer()
+                    Text("独立目录").font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
                 if state.waitingLogin == provider {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("等待登录完成…在浏览器中授权后会自动返回").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text("等待登录完成…在浏览器中授权后会自动识别").font(.system(size: 11)).foregroundStyle(.secondary)
                     }
-                    Button("取消等待") { state.cancelLoginWatch() }
-                        .buttonStyle(PillButtonStyle(color: .secondary))
+                    HStack(spacing: 8) {
+                        Button("取消等待") { state.cancelLoginWatch() }
+                            .buttonStyle(PillButtonStyle(color: .secondary))
+                        Button("重新打开终端") { state.startTerminalLogin(provider, relogin: state.reloginAccount) }
+                            .buttonStyle(PillButtonStyle(color: provider.accent))
+                    }
                 } else {
-                    Button("打开终端登录") { state.startTerminalLogin(provider) }
+                    Button("打开终端登录") { state.startTerminalLogin(provider, relogin: state.reloginAccount) }
                         .buttonStyle(PillButtonStyle(color: provider.accent, filled: true))
                 }
-                Text("提示：切换账号后，已在运行的 \(provider.shortName) 会话需重启才会使用新账号。")
+                Text("登录在临时目录中进行，CLI 当前的账号不会被退出或吊销；完成后临时文件会自动清除。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

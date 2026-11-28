@@ -81,8 +81,19 @@ public final class AccountManager: @unchecked Sendable {
                 throw ProviderError.unsupported("无法识别并保存当前登录的账号（\(current.error ?? "未知原因")），为避免丢失已取消切换，请稍后重试")
             }
         }
-        guard let secret = store.secret(for: account) else {
+        guard var secret = store.secret(for: account) else {
             throw ProviderError.invalidCredential("找不到该账号的凭据，请重新登录添加")
+        }
+        // 先确认目标账号的登录还有效（顺便刷新 token），避免把一份已被吊销的凭据写给 CLI
+        do {
+            let (_, refreshed) = try await p.fetchUsage(secret, isLive: false)
+            if let refreshed {
+                try? store.setSecret(refreshed, for: account)
+                secret = refreshed
+            }
+        } catch {
+            if ProviderError.isLoginExpired(error) { throw error }
+            // 网络问题等：不影响切换
         }
         try p.activate(secret)
     }
@@ -103,7 +114,8 @@ public final class AccountManager: @unchecked Sendable {
             }
             return AccountUsage(account: updated, isActive: isActive, snapshot: snapshot, updatedAt: Date())
         } catch {
-            return AccountUsage(account: account, isActive: isActive, error: error.localizedDescription, updatedAt: Date())
+            return AccountUsage(account: account, isActive: isActive, error: error.localizedDescription,
+                                needsRelogin: ProviderError.isLoginExpired(error), updatedAt: Date())
         }
     }
 
@@ -117,32 +129,85 @@ public final class AccountManager: @unchecked Sendable {
 
     // MARK: - 新增账号
 
-    /// 当前 live 凭据指纹，用于检测「用户在终端里登录了新账号」
-    public func liveFingerprint(_ id: ProviderID) -> String? {
-        provider(id).readLive().map { provider(id).fingerprint($0) }
+    /// 一次进行中的隔离登录：在临时目录里运行官方登录命令
+    public struct IsolatedLogin: Sendable {
+        public let provider: ProviderID
+        public let dir: URL
+        public let script: URL
     }
 
-    /// 在终端中运行官方登录命令（Claude / Codex）。登录完成后 cc-bar 会自动识别并保存新账号。
-    public func openLoginInTerminal(_ id: ProviderID) throws -> URL {
-        let command: String
-        switch id {
-        case .claude: command = "claude auth login"
-        case .codex: command = "codex login"
-        case .antigravity: command = "agy"
+    public func supportsIsolatedLogin(_ id: ProviderID) -> Bool {
+        provider(id).isolatedLoginCommand(dir: Paths.caches) != nil
+    }
+
+    /// 准备隔离登录：新账号登录到临时目录，CLI 当前的登录完全不受影响（也就不会被吊销）。
+    /// 返回的 script 用「终端」打开即可。
+    public func beginIsolatedLogin(_ id: ProviderID) throws -> IsolatedLogin {
+        let dir = Paths.caches.appendingPathComponent("login-\(id.rawValue)-\(UUID().uuidString.prefix(8).lowercased())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        guard let (env, command) = provider(id).isolatedLoginCommand(dir: dir) else {
+            throw ProviderError.unsupported("\(id.displayName) 不支持在终端中添加账号")
         }
+        let exports = env.sorted { $0.key < $1.key }.map { "export \($0.key)=\(Self.shellQuote($0.value))" }
         let script = """
         #!/bin/zsh -l
         clear
         echo "cc-bar：正在为 \(id.displayName) 登录新账号"
-        echo "（不需要先退出旧账号，cc-bar 已经保存了它，登录完成后可在菜单栏一键切换）"
+        echo "（在独立的临时目录中登录，不会影响也不会退出你当前的账号）"
         echo
+        \(exports.joined(separator: "\n"))
         \(command)
         echo
-        echo "✅ 完成，可以关闭此窗口。cc-bar 会自动识别新账号。"
+        echo "✅ 完成，可以关闭此窗口。cc-bar 会自动识别并保存新账号。"
         """
-        let url = Paths.caches.appendingPathComponent("login-\(id.rawValue).command")
+        let url = dir.appendingPathComponent("login.command")
         try Paths.atomicWrite(Data(script.utf8), to: url, permissions: 0o700)
-        return url
+        return IsolatedLogin(provider: id, dir: dir, script: url)
+    }
+
+    /// 检查隔离登录是否完成：完成则识别并保存账号（已存在的同一账号会更新凭据），否则返回 nil
+    public func collectIsolatedLogin(_ login: IsolatedLogin) async throws -> SavedAccount? {
+        let p = provider(login.provider)
+        guard let cred = p.readIsolated(dir: login.dir) else { return nil }
+        let identity = try await p.identify(cred)
+        let account = try await save(cred, identity: identity, provider: login.provider)
+        // 该账号恰好也是 CLI 当前账号（CLI 的登录已失效时的「重新登录」），顺便把新凭据交给 CLI
+        if let live = p.readLive(), (try? await p.identify(live))?.identity == identity.identity,
+           let saved = store.secret(for: account) {
+            try? p.activate(saved)
+        }
+        return account
+    }
+
+    /// 清理隔离登录的临时目录与临时凭据
+    public func finishIsolatedLogin(_ login: IsolatedLogin) {
+        provider(login.provider).cleanupIsolated(dir: login.dir)
+    }
+
+    /// 清理被取消或中断的隔离登录（超过 30 分钟的临时目录及其临时凭据），以及旧版本留下的登录脚本
+    public func sweepStaleLogins(olderThan age: TimeInterval = 1800) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.creationDateKey, .isDirectoryKey]
+        guard let items = try? fm.contentsOfDirectory(at: Paths.caches, includingPropertiesForKeys: keys) else { return }
+        for url in items where url.lastPathComponent.hasPrefix("login-") {
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            guard values?.isDirectory == true else {
+                if url.pathExtension == "command" { try? fm.removeItem(at: url) }
+                continue
+            }
+            guard let created = values?.creationDate, Date().timeIntervalSince(created) > age else { continue }
+            let parts = url.lastPathComponent.split(separator: "-")
+            if parts.count >= 2, let id = ProviderID(rawValue: String(parts[1])) {
+                if let p = providers[id] { p.cleanupIsolated(dir: url) } else { try? fm.removeItem(at: url) }
+            } else {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// 从 Antigravity Tools 导入账号，返回新增数量

@@ -44,7 +44,9 @@ struct ProviderDetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 AccountHeader(provider: provider, usage: usage)
 
-                if let error = usage.error {
+                if usage.needsRelogin {
+                    ReloginBanner(account: usage.account, accent: provider.accent, stale: usage.snapshot != nil)
+                } else if let error = usage.error {
                     ErrorBanner(text: error, stale: usage.snapshot != nil)
                 }
 
@@ -204,7 +206,9 @@ struct OtherAccountsCard: View {
                                     PlanBadge(plan: plan, color: provider.accent)
                                 }
                             }
-                            if let snap = u.snapshot {
+                            if u.needsRelogin {
+                                Text("登录已失效").font(.system(size: 9.5, weight: .medium)).foregroundStyle(.orange)
+                            } else if let snap = u.snapshot {
                                 HStack(spacing: 8) {
                                     MiniMeter(label: "5h", used: snap.sessionWindow?.usedPercent, accent: provider.accent)
                                     if let w = snap.weeklyWindow {
@@ -218,6 +222,9 @@ struct OtherAccountsCard: View {
                         Spacer(minLength: 4)
                         if state.switching == u.id {
                             ProgressView().controlSize(.mini)
+                        } else if u.needsRelogin {
+                            Button("重新登录") { state.relogin(u.account) }
+                                .buttonStyle(PillButtonStyle(color: .orange))
                         } else {
                             Button("切换") { state.switchTo(u.account) }
                                 .buttonStyle(PillButtonStyle(color: provider.accent))
@@ -282,6 +289,32 @@ struct ErrorBanner: View {
                 Text(text).lineLimit(4).fixedSize(horizontal: false, vertical: true)
                 if stale { Text("下方为上次成功获取的数据").foregroundStyle(.secondary) }
             }
+        }
+        .font(.system(size: 10.5))
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+    }
+}
+
+/// 登录已失效：提示原因并提供一键重新登录
+struct ReloginBanner: View {
+    @EnvironmentObject var state: AppState
+    let account: SavedAccount
+    let accent: Color
+    var stale = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "person.crop.circle.badge.exclamationmark").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("登录已失效").font(.system(size: 11, weight: .semibold))
+                Text(stale ? "可能在 CLI 中 logout 过；下方为上次的数据" : "可能在 CLI 中 logout 过")
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button("重新登录") { state.relogin(account) }
+                .buttonStyle(PillButtonStyle(color: .orange, filled: true))
         }
         .font(.system(size: 10.5))
         .padding(8)

@@ -92,10 +92,28 @@ public final class CodexProvider: UsageProvider, @unchecked Sendable {
             if isLive, let refreshed { try? activate(refreshed) }
         }
 
-        guard let token = J.string(tokens["access_token"]) else { throw ProviderError.notLoggedIn }
-        var headers = ["Authorization": "Bearer \(token)", "User-Agent": Self.userAgent]
-        if let accountID = J.string(tokens["account_id"]) { headers["ChatGPT-Account-Id"] = accountID }
-        let usage = try await HTTP.json(Self.usageURL, headers: headers)
+        guard J.string(tokens["access_token"]) != nil else { throw ProviderError.notLoggedIn }
+        func headers(_ tokens: [String: Any]) -> [String: String] {
+            var h = ["Authorization": "Bearer \(J.string(tokens["access_token"]) ?? "")", "User-Agent": Self.userAgent]
+            if let accountID = J.string(tokens["account_id"]) { h["ChatGPT-Account-Id"] = accountID }
+            return h
+        }
+        let usage: [String: Any]
+        do {
+            usage = try await HTTP.json(Self.usageURL, headers: headers(tokens))
+        } catch let error as HTTPError where error.statusCode == 401 {
+            // access token 被提前作废：刷新一次再试，仍然 401 说明这份登录已失效
+            tokens = try await refresh(tokens: tokens)
+            json["tokens"] = tokens
+            json["last_refresh"] = ISO8601DateFormatter().string(from: Date())
+            refreshed = Credential(json: json)
+            if isLive, let refreshed { try? activate(refreshed) }
+            do {
+                usage = try await HTTP.json(Self.usageURL, headers: headers(tokens))
+            } catch let error as HTTPError where error.statusCode == 401 {
+                throw ProviderError.loginExpired("刷新后仍返回 401")
+            }
+        }
 
         var snapshot = Self.parseUsage(usage)
         snapshot.email = J.string(usage["email"])
@@ -119,8 +137,26 @@ public final class CodexProvider: UsageProvider, @unchecked Sendable {
             }
             return updated
         } catch {
-            throw ProviderError.refreshFailed(error.localizedDescription)
+            throw ProviderError.classifyRefresh(error)
         }
+    }
+
+    // MARK: - 隔离登录
+
+    /// `codex login` 会先吊销当前已登录账号的 token 再登录（clear_existing_auth_before_login），
+    /// 所以新增账号时用一个空的 CODEX_HOME 登录，完全不碰 ~/.codex/auth.json
+    public func isolatedLoginCommand(dir: URL) -> (env: [String: String], command: String)? {
+        (["CODEX_HOME": dir.path], "codex login -c cli_auth_credentials_store=file")
+    }
+
+    public func readIsolated(dir: URL) -> Credential? {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("auth.json")), let json = data.jsonObject(),
+              let tokens = J.dict(json["tokens"]), J.string(tokens["refresh_token"]) != nil else { return nil }
+        return Credential(json: json)
+    }
+
+    public func cleanupIsolated(dir: URL) {
+        try? FileManager.default.removeItem(at: dir)
     }
 
     static func window(_ raw: Any?, id: String, title: String? = nil) -> RateWindow? {

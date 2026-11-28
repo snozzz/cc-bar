@@ -36,6 +36,31 @@ enum Snapshotter {
                                  to: dir.appendingPathComponent("\(name)-\(suffix).png"))
                 }
             }
+            // 额外的状态：图标被挡住时的窗口、登录已失效
+            state.selected = .claude
+            state.route = .main
+            state.statusItemHidden = true
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            await render(state: state, settings: settings, appearance: .aqua, inWindow: true,
+                         to: dir.appendingPathComponent("window-hidden-light.png"))
+            state.statusItemHidden = false
+            if var accounts = state.states[.claude]?.accounts, let i = accounts.firstIndex(where: { !$0.isActive }) {
+                let original = accounts
+                accounts[i].needsRelogin = true
+                if let j = accounts.firstIndex(where: \.isActive) { accounts[j].needsRelogin = true }
+                state.states[.claude]?.accounts = accounts
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                await render(state: state, settings: settings, appearance: .aqua,
+                             to: dir.appendingPathComponent("relogin-light.png"))
+                state.reloginAccount = accounts[i].account
+                state.route = .addAccount(.claude)
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                await render(state: state, settings: settings, appearance: .darkAqua,
+                             to: dir.appendingPathComponent("relogin-add-dark.png"))
+                state.reloginAccount = nil
+                state.route = .main
+                state.states[.claude]?.accounts = original
+            }
             // 菜单栏图标
             if let tiff = StatusItemController.renderBars(state.menuBarEntries()).tiffRepresentation {
                 try? tiff.write(to: dir.appendingPathComponent("menubar-icon.tiff"))
@@ -45,8 +70,9 @@ enum Snapshotter {
         }
     }
 
-    private static func render(state: AppState, settings: AppSettings, appearance: NSAppearance.Name, to url: URL) async {
-        let root = PopoverView()
+    private static func render(state: AppState, settings: AppSettings, appearance: NSAppearance.Name,
+                               inWindow: Bool = false, to url: URL) async {
+        let root = PopoverView(inWindow: inWindow)
             .environmentObject(state)
             .environmentObject(settings)
             .background(Color(nsColor: .windowBackgroundColor))

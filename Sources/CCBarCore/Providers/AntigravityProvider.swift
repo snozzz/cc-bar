@@ -119,7 +119,7 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
                     lastError = error
                     // invalid_grant：refresh token 本身已失效，换客户端也没用
                     if case .status(_, let body) = error, body.contains("invalid_grant") {
-                        throw ProviderError.refreshFailed("登录已失效，请重新登录该账号")
+                        throw ProviderError.loginExpired("invalid_grant")
                     }
                     // 其它（invalid_client / unauthorized_client）：换下一个客户端
                 } catch {
