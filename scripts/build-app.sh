@@ -34,6 +34,7 @@ echo "✓ 已生成 $APP ($(du -sh "$APP" | cut -f1))"
 
 if [[ "${INSTALL:-0}" == "1" ]]; then
   pkill -x CCBar 2>/dev/null || true
+  for _ in {1..50}; do pgrep -x CCBar >/dev/null || break; sleep 0.1; done
   rm -rf /Applications/cc-bar.app
   cp -R "$APP" /Applications/
   echo "✓ 已安装到 /Applications/cc-bar.app"

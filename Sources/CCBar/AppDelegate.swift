@@ -16,14 +16,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        controller = StatusItemController(state: state)
+        let controller = StatusItemController(state: state)
+        self.controller = controller
         state.start()
         if settings.notificationsEnabled { state.notifier.requestAuthorization() }
+        state.onCompactIcon = { [weak controller] in controller?.retryIconAfterCompacting() }
+
+        // 菜单栏图标被刘海 / 其它图标挤掉时，直接弹出窗口
+        if ProcessInfo.processInfo.environment["CCBAR_OPEN"] == nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak controller] in
+                controller?.checkVisibilityAfterLaunch()
+            }
+        }
 
         // 调试：CCBAR_OPEN=main|settings|codex|antigravity 启动后自动打开面板
         if let route = ProcessInfo.processInfo.environment["CCBAR_OPEN"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                self?.controller?.togglePopover()
+                if route == "window" { self?.controller?.showPanel() } else { self?.controller?.togglePopover() }
                 switch route {
                 case "settings": state.route = .settings
                 case "codex": state.selected = .codex
@@ -32,5 +41,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    /// 在访达 / 启动台 / Spotlight 中再次打开 cc-bar 时显示面板
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        controller?.showPanel()
+        return false
     }
 }

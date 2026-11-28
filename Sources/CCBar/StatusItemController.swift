@@ -5,10 +5,12 @@ import SwiftUI
 
 /// 菜单栏图标 + 弹出面板
 @MainActor
-final class StatusItemController: NSObject, NSPopoverDelegate {
+final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private let state: AppState
     private let statusItem: NSStatusItem
     private let popover = NSPopover()
+    /// 菜单栏图标看不到时使用的独立窗口
+    private var window: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
     private var eventMonitor: Any?
 
@@ -52,6 +54,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else if let button = statusItem.button {
+            window?.close()
             state.route = .main
             state.refreshIfStale()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -61,6 +64,95 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        state.route = .main
+    }
+
+    // MARK: - 图标被挡住时
+
+    /// 菜单栏图标此刻是否真的显示在屏幕上。
+    /// 菜单栏放不下时（刘海屏 + 图标太多，或前台 App 菜单很长），系统会把多出来的图标直接隐藏。
+    var isIconVisible: Bool {
+        guard let window = statusItem.button?.window, window.windowNumber > 0 else { return false }
+        if let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(window.windowNumber)) as? [[String: Any]],
+           let onscreen = info.first?[kCGWindowIsOnscreen as String] as? Bool {
+            return onscreen && window.occlusionState.contains(.visible)
+        }
+        return window.occlusionState.contains(.visible)
+    }
+
+    /// 打开面板：图标可见时从图标弹出，否则显示独立窗口
+    func showPanel() {
+        let visible = isIconVisible
+        state.statusItemHidden = !visible
+        if visible {
+            if !popover.isShown { togglePopover() }
+        } else {
+            showWindow()
+        }
+    }
+
+    /// 启动时检查图标是否被挡住，被挡住就直接弹出窗口，避免「打开了却什么都看不到」
+    func checkVisibilityAfterLaunch() {
+        guard !isIconVisible else { state.statusItemHidden = false; return }
+        state.statusItemHidden = true
+        if !state.settings.hiddenIconHintDismissed { showWindow() }
+    }
+
+    /// 改用更窄的图标后再检查一次：能显示了就切回菜单栏弹出
+    func retryIconAfterCompacting() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            if self.isIconVisible {
+                self.state.statusItemHidden = false
+                self.window?.close()
+                self.togglePopover()
+                self.state.showToast("图标已显示在菜单栏")
+            } else {
+                self.state.showToast("仍然放不下：按住 ⌘ 把不常用的菜单栏图标拖走，或退出部分菜单栏 App")
+            }
+        }
+    }
+
+    private func showWindow() {
+        if popover.isShown { popover.performClose(nil) }
+        state.route = .main
+        state.refreshIfStale()
+        let window = self.window ?? makeWindow()
+        self.window = window
+        let wasVisible = window.isVisible
+        if !wasVisible, let fit = window.contentViewController?.view.fittingSize, fit.width > 0 {
+            window.setContentSize(fit)
+            placeTopRight(window)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        // SwiftUI 首次布局后尺寸可能还会变，下一轮再校正一次位置
+        if !wasVisible { DispatchQueue.main.async { [weak self, weak window] in if let window { self?.placeTopRight(window) } } }
+    }
+
+    /// 放到屏幕右上角、菜单栏下方（图标原本该在的位置附近）
+    private func placeTopRight(_ window: NSWindow) {
+        guard let screen = NSScreen.main else { return }
+        let size = window.frame.size
+        let area = screen.visibleFrame
+        window.setFrameOrigin(NSPoint(x: area.maxX - size.width - 12, y: area.maxY - size.height - 8))
+    }
+
+    private func makeWindow() -> NSWindow {
+        let hosting = NSHostingController(rootView: PopoverView(inWindow: true)
+            .environmentObject(state).environmentObject(state.settings))
+        hosting.sizingOptions = .preferredContentSize
+        // 注意：不要用 fullSizeContentView——标题栏安全区会随窗口尺寸变化，和 SwiftUI 自适应尺寸互相触发，导致布局死循环崩溃
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable]
+        window.title = "cc-bar"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.delegate = self
+        return window
+    }
+
+    func windowWillClose(_ notification: Notification) {
         state.route = .main
     }
 
