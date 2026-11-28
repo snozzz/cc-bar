@@ -36,3 +36,56 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(Keychain.read(service: service, account: "t"))
     }
 }
+
+final class JSONTests: XCTestCase {
+    func testNumbersOneAndZero() throws {
+        let obj = try JSONSerialization.jsonObject(with: Data(#"{"a":1,"b":0,"c":true,"d":0.5}"#.utf8)) as! [String: Any]
+        XCTAssertEqual(J.double(obj["a"]), 1)
+        XCTAssertEqual(J.double(obj["b"]), 0)
+        XCTAssertNil(J.double(obj["c"]))
+        XCTAssertEqual(J.double(obj["d"]), 0.5)
+    }
+
+    func testAntigravityParse() throws {
+        let summary = try JSONSerialization.jsonObject(with: Data(#"""
+        {"groups":[{"buckets":[{"bucketId":"3p-weekly","window":"weekly","resetTime":"2026-12-05T07:17:34Z","remainingFraction":1},
+        {"bucketId":"3p-5h","window":"5h","remainingFraction":0.25}],"displayName":"Claude and GPT models"}]}
+        """#.utf8)) as! [String: Any]
+        let models = try JSONSerialization.jsonObject(with: Data(#"""
+        {"models":{"gemini-3-flash":{"displayName":"Gemini 3 Flash","quotaInfo":{"remainingFraction":0.69,"resetTime":"2026-12-04T14:10:24Z"}},
+        "tab_x":{"quotaInfo":{"remainingFraction":1}},
+        "claude-sonnet-4-6":{"displayName":"Claude Sonnet 4.6","quotaInfo":{"remainingFraction":1}}}}
+        """#.utf8)) as! [String: Any]
+        let snap = AntigravityProvider.parse(models: models, summary: summary)
+        XCTAssertEqual(snap.sections.first?.title, "Claude / GPT 模型")
+        XCTAssertEqual(snap.sections.first?.windows.map(\.title), ["5 小时", "本周"])
+        XCTAssertEqual(snap.sections.first?.windows.first?.usedPercent ?? 0, 75, accuracy: 0.01)
+        XCTAssertEqual(snap.sections[1].windows.first?.usedPercent ?? 0, 31, accuracy: 0.01)
+        XCTAssertEqual(snap.sections.last?.windows.count, 2)
+    }
+
+    func testCodexParse() throws {
+        let json = try JSONSerialization.jsonObject(with: Data(#"""
+        {"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":1795864249},
+        "secondary_window":{"used_percent":23,"limit_window_seconds":604800,"reset_after_seconds":506217}},
+        "credits":{"has_credits":false,"unlimited":false,"balance":"0"}}
+        """#.utf8)) as! [String: Any]
+        let snap = CodexProvider.parseUsage(json)
+        XCTAssertEqual(snap.plan, "Plus")
+        XCTAssertEqual(snap.sessionWindow?.title, "5 小时")
+        XCTAssertEqual(snap.weeklyWindow?.usedPercent, 23)
+        XCTAssertNotNil(snap.weeklyWindow?.resetsAt)
+    }
+
+    func testClaudeParse() throws {
+        let json = try JSONSerialization.jsonObject(with: Data(#"""
+        {"five_hour":{"utilization":2.0,"resets_at":"2026-11-28T11:49:59.993839+00:00"},
+         "seven_day":{"utilization":33.0,"resets_at":"2026-12-01T07:59:59.993864+00:00"},
+         "seven_day_opus":null,"extra_usage":{"is_enabled":false}}
+        """#.utf8)) as! [String: Any]
+        let snap = ClaudeProvider.parseUsage(json)
+        XCTAssertEqual(snap.primaryWindows.count, 2)
+        XCTAssertEqual(snap.weeklyWindow?.usedPercent, 33)
+        XCTAssertNotNil(snap.sessionWindow?.resetsAt)
+    }
+}

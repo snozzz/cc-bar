@@ -11,8 +11,14 @@ public enum J {
         return nil
     }
 
+    /// NSNumber 是否为 JSON 布尔值（注意 Swift 中 `NSNumber(1) is Bool` 为 true，不能用 `is Bool` 判断）
+    static func isBool(_ v: Any?) -> Bool {
+        guard let n = v as? NSNumber else { return false }
+        return CFGetTypeID(n) == CFBooleanGetTypeID()
+    }
+
     public static func double(_ v: Any?) -> Double? {
-        if let n = v as? NSNumber, !(v is Bool) { return n.doubleValue }
+        if let n = v as? NSNumber, !isBool(n) { return n.doubleValue }
         if let s = v as? String { return Double(s) }
         return nil
     }
@@ -31,7 +37,7 @@ public enum J {
 
     /// 解析 ISO8601（带或不带小数秒、任意精度小数秒）或 Unix 秒/毫秒时间戳。
     public static func date(_ v: Any?) -> Date? {
-        if let n = double(v), !(v is String) {
+        if !(v is String), let n = double(v) {
             return Date(timeIntervalSince1970: n > 10_000_000_000 ? n / 1000 : n)
         }
         guard let s = v as? String, !s.isEmpty else { return nil }

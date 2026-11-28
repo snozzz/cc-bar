@@ -1,6 +1,6 @@
 import Foundation
 
-/// cc-bar 核心库版本号
-public enum CCBarCore {
+public enum AppInfo {
     public static let version = "0.1.0"
+    public static let repoURL = URL(string: "https://github.com/snozzz/cc-bar")!
 }
