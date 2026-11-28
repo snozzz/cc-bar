@@ -71,6 +71,16 @@ public final class AccountManager: @unchecked Sendable {
         let p = provider(account.provider)
         let current = await syncLive(account.provider)   // 先保存当前账号的最新凭据
         if current.account?.id == account.id { return }
+        // 当前登录的账号没能识别保存（例如断网）时，若它也不是已保存账号的同一份凭据，则拒绝切换，避免把它覆盖丢失
+        if let live = current.credential, current.account == nil {
+            let fp = p.fingerprint(live)
+            let known = store.all(account.provider).contains { saved in
+                store.secret(for: saved).map { p.fingerprint($0) == fp } ?? false
+            }
+            if !known {
+                throw ProviderError.unsupported("无法识别并保存当前登录的账号（\(current.error ?? "未知原因")），为避免丢失已取消切换，请稍后重试")
+            }
+        }
         guard let secret = store.secret(for: account) else {
             throw ProviderError.invalidCredential("找不到该账号的凭据，请重新登录添加")
         }

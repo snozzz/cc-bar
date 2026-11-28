@@ -43,8 +43,9 @@ public enum Paths {
         return url
     }
 
-    /// 原子写文件并设置权限
-    public static func atomicWrite(_ data: Data, to url: URL, permissions: Int? = nil) throws {
+    /// 原子写文件并设置权限（若目标是软链接，则写入链接指向的真实文件）
+    public static func atomicWrite(_ data: Data, to target: URL, permissions: Int? = nil) throws {
+        let url = target.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).ccbar-\(UUID().uuidString.prefix(8))")
         try data.write(to: tmp)
