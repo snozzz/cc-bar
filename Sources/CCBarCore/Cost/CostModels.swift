@@ -88,7 +88,7 @@ public struct CostSummary: Hashable, Sendable {
 
     public init() {}
 
-    static let dayFormatter: DateFormatter = {
+    public static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.calendar = Calendar(identifier: .gregorian)
         f.locale = Locale(identifier: "en_US_POSIX")

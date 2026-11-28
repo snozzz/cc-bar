@@ -13,7 +13,7 @@ public enum Keychain {
         case writeFailed(String)
         public var errorDescription: String? {
             switch self {
-            case .writeFailed(let msg): return "写入钥匙串失败：\(msg)"
+            case .writeFailed(let msg): return "写入钥匙串失败：\(msg.prefix(120))"
             }
         }
     }
@@ -59,11 +59,20 @@ public enum Keychain {
         return nil
     }
 
+    /// `security -i` 单行输入上限约 4096 字节
+    static let interactiveLineLimit = 4000
+
     /// 新增或更新密码（-U）。
+    /// 优先通过 `security -i` 的 stdin 传入（不出现在进程参数中）；超过单行上限时回退到参数传递（与 Claude Code 的做法一致）。
     public static func write(service: String, account: String, value: String) throws {
         let hex = Data(value.utf8).map { String(format: "%02x", $0) }.joined()
         let command = "add-generic-password -U -s \(quote(service)) -a \(quote(account)) -X \(hex)\n"
-        let result = try Shell.run(tool, ["-i"], stdin: Data(command.utf8), timeout: 10)
+        let result: Shell.Result
+        if command.utf8.count <= interactiveLineLimit {
+            result = try Shell.run(tool, ["-i"], stdin: Data(command.utf8), timeout: 10)
+        } else {
+            result = try Shell.run(tool, ["add-generic-password", "-U", "-s", service, "-a", account, "-X", hex], timeout: 10)
+        }
         // `security -i` 出错时退出码可能仍为 0，回读校验一次
         guard read(service: service, account: account) == value else {
             throw KeychainError.writeFailed(result.stderrString.trimmingCharacters(in: .whitespacesAndNewlines))

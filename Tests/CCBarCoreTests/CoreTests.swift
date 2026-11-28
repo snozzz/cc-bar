@@ -127,3 +127,26 @@ final class LineSplitterTests: XCTestCase {
         XCTAssertEqual(sp.consumed, Int64(input.utf8.count))
     }
 }
+
+final class SecretTests: XCTestCase {
+    func testLargeSecretRoundTrip() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-secret-\(UUID().uuidString)/accounts.json")
+        let store = AccountStore(file: file)
+        let account = SavedAccount(provider: .codex, identity: "x", email: "x@y.z", plan: nil)
+        store.upsert(account)
+        let big = Credential(json: ["blob": String(repeating: "abcdef0123", count: 1000)])!
+        try store.setSecret(big, for: account)
+        let fresh = AccountStore(file: file)
+        XCTAssertEqual(fresh.secret(for: account), big)
+        fresh.remove(account)
+        try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+    }
+
+    func testKeychainLargeValueFallsBackToArgv() throws {
+        let service = "cc-bar.test.\(UUID().uuidString.prefix(6))"
+        let value = String(repeating: "x", count: 5000)
+        try Keychain.write(service: service, account: "t", value: value)
+        XCTAssertEqual(Keychain.read(service: service, account: "t"), value)
+        Keychain.delete(service: service, account: "t")
+    }
+}

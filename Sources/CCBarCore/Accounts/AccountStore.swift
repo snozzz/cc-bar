@@ -2,17 +2,20 @@ import Foundation
 
 /// 已保存账号的持久化：
 /// - 元数据（邮箱、套餐、备注）：~/Library/Application Support/cc-bar/accounts.json
-/// - 凭据：钥匙串 service=`cc-bar.accounts`，account=`<provider>.<id>`
+/// - 凭据：~/Library/Application Support/cc-bar/secrets/<provider>.<id>.bin（AES-GCM 加密，主密钥在钥匙串 `cc-bar.master`）
 public final class AccountStore: @unchecked Sendable {
-    public static let keychainService = "cc-bar.accounts"
+    /// 旧版本把凭据直接存在钥匙串里，读取时自动迁移
+    static let legacyKeychainService = "cc-bar.accounts"
 
     private let file: URL
+    private let secretsDir: URL
     private let lock = NSLock()
     private var accounts: [SavedAccount]
     private var secrets: [String: Credential] = [:]
 
     public init(file: URL = Paths.appSupport.appendingPathComponent("accounts.json")) {
         self.file = file
+        secretsDir = file.deletingLastPathComponent().appendingPathComponent("secrets", isDirectory: true)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         accounts = (try? Data(contentsOf: file)).flatMap { try? decoder.decode([SavedAccount].self, from: $0) } ?? []
@@ -47,7 +50,8 @@ public final class AccountStore: @unchecked Sendable {
             secrets[account.id] = nil
             persist()
         }
-        Keychain.delete(service: Self.keychainService, account: keychainKey(account))
+        try? FileManager.default.removeItem(at: secretFile(account))
+        Keychain.delete(service: Self.legacyKeychainService, account: keychainKey(account))
     }
 
     public func move(_ provider: ProviderID, from source: IndexSet, to destination: Int) {
@@ -66,18 +70,35 @@ public final class AccountStore: @unchecked Sendable {
 
     private func keychainKey(_ account: SavedAccount) -> String { "\(account.provider.rawValue).\(account.id)" }
 
+    private func secretFile(_ account: SavedAccount) -> URL {
+        secretsDir.appendingPathComponent("\(keychainKey(account)).bin")
+    }
+
     public func secret(for account: SavedAccount) -> Credential? {
         if let cached = lock.withLock({ secrets[account.id] }) { return cached }
-        guard let raw = Keychain.read(service: Self.keychainService, account: keychainKey(account)) else { return nil }
-        let cred = Credential(data: Data(raw.utf8))
-        lock.withLock { secrets[account.id] = cred }
+        var cred: Credential?
+        if let sealed = try? Data(contentsOf: secretFile(account)), let data = try? SecretBox.open(sealed) {
+            cred = Credential(data: data)
+        } else if let raw = Keychain.read(service: Self.legacyKeychainService, account: keychainKey(account)) {
+            cred = Credential(data: Data(raw.utf8))
+            if let cred, (try? writeSecretFile(cred, for: account)) != nil {
+                Keychain.delete(service: Self.legacyKeychainService, account: keychainKey(account))
+            }
+        }
+        if let cred { lock.withLock { secrets[account.id] = cred } }
         return cred
     }
 
     public func setSecret(_ credential: Credential, for account: SavedAccount) throws {
         if lock.withLock({ secrets[account.id] }) == credential { return }
-        try Keychain.write(service: Self.keychainService, account: keychainKey(account), value: credential.string)
+        try writeSecretFile(credential, for: account)
         lock.withLock { secrets[account.id] = credential }
+    }
+
+    private func writeSecretFile(_ credential: Credential, for account: SavedAccount) throws {
+        try FileManager.default.createDirectory(at: secretsDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try Paths.atomicWrite(SecretBox.seal(credential.data), to: secretFile(account), permissions: 0o600)
     }
 
     private func persist() {
