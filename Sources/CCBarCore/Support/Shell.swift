@@ -45,6 +45,9 @@ public enum Shell {
             process.standardInput = FileHandle.nullDevice
         }
 
+        // 注意：不要用 waitUntilExit()，它在后台线程上靠 RunLoop 轮询，每次会白等几十毫秒
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do {
             try process.run()
         } catch {
@@ -74,8 +77,35 @@ public enum Shell {
             process.terminate()
             throw ShellError.timedOut(executable)
         }
-        process.waitUntilExit()
+        exited.wait()
         return Result(status: process.terminationStatus, stdout: outData, stderr: errData)
+    }
+
+    /// 流式读取子进程 stdout（用于解压大文件，避免整块读入内存），返回退出码
+    @discardableResult
+    public static func stream(_ executable: String, _ arguments: [String], chunkSize: Int = 4 << 20,
+                              _ onChunk: (Data) -> Void) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do { try process.run() } catch { throw ShellError.launchFailed(executable) }
+        let fh = outPipe.fileHandleForReading
+        // 每块单独 autoreleasepool：FileHandle 返回的 Data 是 autorelease 的，后台线程不及时释放会堆积
+        var reading = true
+        while reading {
+            autoreleasepool {
+                guard let chunk = try? fh.read(upToCount: chunkSize), !chunk.isEmpty else { reading = false; return }
+                onChunk(chunk)
+            }
+        }
+        exited.wait()
+        return process.terminationStatus
     }
 
     /// 在常见路径中查找可执行文件（GUI App 不继承 shell 的 PATH）。

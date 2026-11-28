@@ -89,3 +89,41 @@ final class JSONTests: XCTestCase {
         XCTAssertNotNil(snap.sessionWindow?.resetsAt)
     }
 }
+
+final class LineSplitterTests: XCTestCase {
+    func collect(_ input: String, chunk: Int, skip: Int64 = 0, filter: ((UnsafeRawBufferPointer) -> Bool)? = nil) -> ([String], CostScanner.LineSplitter) {
+        var splitter = CostScanner.LineSplitter(skip: skip, headFilter: filter)
+        var lines: [String] = []
+        let data = Data(input.utf8)
+        var i = 0
+        while i < data.count {
+            let piece = data.subdata(in: i..<min(i + chunk, data.count))
+            splitter.feed(piece) { lines.append(String(decoding: $0, as: UTF8.self)) }
+            i += chunk
+        }
+        return (lines, splitter)
+    }
+
+    func testSplitsAcrossChunks() {
+        for chunk in [1, 2, 3, 7, 100] {
+            let (lines, sp) = collect("ab\ncdef\n\nghi\npartial", chunk: chunk)
+            XCTAssertEqual(lines, ["ab", "cdef", "ghi"], "chunk \(chunk)")
+            XCTAssertEqual(sp.consumed, 13)
+            XCTAssertEqual(sp.total, 20)
+        }
+    }
+
+    func testSkip() {
+        let (lines, sp) = collect("ab\ncdef\nghi\n", chunk: 2, skip: 3)
+        XCTAssertEqual(lines, ["cdef", "ghi"])
+        XCTAssertEqual(sp.consumed, 9)
+    }
+
+    func testHeadFilterDiscardsLongLines() {
+        let long = String(repeating: "x", count: 5000)
+        let input = "{\"type\":\"token_count\"}\n\(long)\n{\"type\":\"turn_context\"}\n"
+        let (lines, sp) = collect(input, chunk: 64, filter: CostScanner.codexHeadFilter)
+        XCTAssertEqual(lines, ["{\"type\":\"token_count\"}", "{\"type\":\"turn_context\"}"])
+        XCTAssertEqual(sp.consumed, Int64(input.utf8.count))
+    }
+}
