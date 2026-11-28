@@ -5,8 +5,8 @@
 <h1 align="center">cc-bar</h1>
 
 <p align="center">
-  轻量的 macOS 菜单栏工具：实时查看 <b>Claude Code / Codex / Antigravity</b> 的额度与成本，并支持<b>多账号一键切换</b>。<br>
-  <sub>A lightweight macOS menu bar app that shows live quotas (5-hour / weekly / reset time), token cost, and one-click account switching for Claude Code, Codex and Antigravity.</sub>
+  轻量的 macOS 菜单栏 / Windows 悬浮球工具：实时查看 <b>Claude Code / Codex / Antigravity</b> 的额度与成本，并支持<b>多账号一键切换</b>。<br>
+  <sub>A lightweight macOS menu bar app and Windows floating widget that shows live quotas (5-hour / weekly / reset time), token cost, and one-click account switching for Claude Code, Codex and Antigravity.</sub>
 </p>
 
 <p align="center">
@@ -40,7 +40,31 @@
 | **Codex** | `chatgpt.com/backend-api/wham/usage`（5 小时 / 本周 / 代码审查 / Credits，按工作区分别查询） | `~/.codex/auth.json` | `~/.codex/sessions/**/*.jsonl(.zst)` |
 | **Antigravity** | cloudcode-pa `retrieveUserQuotaSummary`（模型组 5 小时 / 本周）+ `fetchAvailableModels`（各模型剩余） | 钥匙串 `gemini` / `antigravity`（agy CLI） | 暂不支持（本地无 token 日志） |
 
-## 安装
+## Windows 版
+
+Windows 上没有顶部菜单栏，所以换成了**托盘图标 + 圆形悬浮球**：
+
+- 悬浮球就是 cc-bar 的 logo，三条彩色进度条分别是 Claude / Codex / Antigravity 当前账号的实时用量（取 5 小时与本周中较高者），默认置顶、可随意拖动，位置会记住。
+- 点一下悬浮球，面板从它下方展开（下方放不下时向上展开）；内容与 macOS 版一致：额度、节奏线、重置时间、其它账号与工作区、成本估算、添加 / 切换 / 管理账号。
+- 在悬浮球上**右键**：置顶显示 / 隐藏悬浮球 / 立即刷新 / 设置 / 退出。隐藏后可以从右下角托盘图标重新显示，托盘图标同样能打开面板。
+- 轻量：单个 exe 约 2 MB，无需安装。面板用系统自带的 WebView2 渲染，只在打开时创建、关闭 2 分钟后释放，平时常驻的只有一个约 30 MB 的进程。
+
+**安装**：从 [Releases](https://github.com/snozzz/cc-bar/releases) 下载 `cc-bar-vX.Y.Z-windows-x64.zip`，解压后运行 `cc-bar.exe` 即可（需要 Windows 10/11，WebView2 运行时一般已自带）。设置里可以打开「开机自动启动」。
+
+与 macOS 版的差异：
+
+| | Windows 上的位置 |
+|---|---|
+| Claude Code 凭据 | `%USERPROFILE%\.claude\.credentials.json`（或 `CLAUDE_CONFIG_DIR`） |
+| Codex 凭据 | `%USERPROFILE%\.codex\auth.json`（或 `CODEX_HOME`） |
+| agy 凭据 | Windows 凭据管理器 `gemini:antigravity` |
+| cc-bar 数据 | `%APPDATA%\cc-bar`（账号凭据用 DPAPI 加密），缓存与日志在 `%LOCALAPPDATA%\cc-bar` |
+
+- 网络请求走 WinINet，自动使用系统代理 / PAC 设置。
+- 目前只读取 Windows 本机安装的 CLI；在 WSL 里运行的 Claude Code / Codex 暂不支持。
+- 自行构建：`cd windows && cargo build --release`（MSVC 工具链，WebView2 加载器静态链接进 exe）。
+
+## 安装（macOS）
 
 需要 macOS 14+、Xcode 16 / Swift 6 工具链。
 
@@ -52,7 +76,7 @@ INSTALL=1 scripts/build-app.sh     # 构建并安装到 /Applications，随后�
 
 - 只构建不安装：`scripts/build-app.sh`，产物在 `build/cc-bar.app`
 - 通用包（arm64 + x86_64）：`UNIVERSAL=1 scripts/build-app.sh`
-- 也可以在 [Releases](https://github.com/snozzz/cc-bar/releases) 下载打好的 zip。App 为 ad-hoc 签名，首次打开如被拦截，执行 `xattr -dr com.apple.quarantine /Applications/cc-bar.app` 或在「系统设置 → 隐私与安全性」中允许。
+- 也可以在 [Releases](https://github.com/snozzz/cc-bar/releases) 下载打好的 `cc-bar-vX.Y.Z-macos.zip`。App 为 ad-hoc 签名，首次打开如被拦截，执行 `xattr -dr com.apple.quarantine /Applications/cc-bar.app` 或在「系统设置 → 隐私与安全性」中允许。
 
 启动后在设置里可打开「开机自动启动」。
 
@@ -114,6 +138,7 @@ Sources/CCBarCore/        纯逻辑，不依赖 UI
   Cost/                   增量日志扫描、价格表
   Support/                钥匙串、HTTP、进程、加密等工具
 Sources/CCBar/            菜单栏 App（AppKit 状态栏 + SwiftUI 面板）
+windows/                  Windows 版（Rust：Win32 悬浮球与托盘 + WebView2 面板）
 scripts/                  打包、截图、图标脚本
 ```
 

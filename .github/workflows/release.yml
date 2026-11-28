@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  macos:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
@@ -18,12 +18,43 @@ jobs:
         run: UNIVERSAL=1 VERSION="${GITHUB_REF_NAME#v}" scripts/build-app.sh
       - name: Package
         run: |
-          cd build
-          ditto -c -k --keepParent cc-bar.app "cc-bar-${GITHUB_REF_NAME}.zip"
-          shasum -a 256 "cc-bar-${GITHUB_REF_NAME}.zip" > "cc-bar-${GITHUB_REF_NAME}.zip.sha256"
+          mkdir -p dist
+          ditto -c -k --keepParent build/cc-bar.app "dist/cc-bar-${GITHUB_REF_NAME}-macos.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        working-directory: windows
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path windows/target/release/cc-bar.exe -DestinationPath "dist/cc-bar-$env:GITHUB_REF_NAME-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+
+  publish:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" build/cc-bar-*.zip build/cc-bar-*.zip.sha256 \
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "cc-bar $GITHUB_REF_NAME" --generate-notes

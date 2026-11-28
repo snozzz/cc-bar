@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  build:
+  macos:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
@@ -14,3 +14,19 @@ jobs:
         run: swift build -c release
       - name: Test
         run: swift test
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cc-bar-windows-x64
+          path: windows/target/release/cc-bar.exe
