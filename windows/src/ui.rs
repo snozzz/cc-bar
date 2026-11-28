@@ -567,6 +567,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_COPYDATA => {
             let data = &*(lp.0 as *const COPYDATASTRUCT);
             let route = String::from_utf8_lossy(std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize)).to_string();
+            if route == "!hide" {
+                hide_panel();
+                return LRESULT(1);
+            }
             *u.pending_route.borrow_mut() = Some(route);
             let anchor = if core().settings().ball_visible { Anchor::Ball } else { tray_anchor() };
             if u.panel_visible.get() {
@@ -593,6 +597,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if !u.panel_visible.get() {
                     u.webview.borrow_mut().take();
                     u.panel_ready.set(false);
+                    util::log("面板已闲置，WebView2 已释放");
                 }
             }
             _ => {}
@@ -904,6 +909,7 @@ fn hide_panel() {
     }
     set_mouse_hook(false);
     u.panel_visible.set(false);
+    util::log("面板已关闭");
     u.last_hidden.set(Some(Instant::now()));
     unsafe {
         let _ = ShowWindow(u.panel.get(), SW_HIDE);

@@ -49,7 +49,7 @@ Windows 上没有顶部菜单栏，所以换成了**托盘图标 + 圆形悬浮�
 - 在悬浮球上**右键**：置顶显示 / 隐藏悬浮球 / 立即刷新 / 设置 / 退出。隐藏后可以从右下角托盘图标重新显示，托盘图标同样能打开面板。
 - 轻量：单个 exe 约 2 MB，无需安装。面板用系统自带的 WebView2 渲染，只在打开时创建、关闭 2 分钟后释放，平时常驻的只有一个约 30 MB 的进程。
 
-**安装**：从 [Releases](https://github.com/snozzz/cc-bar/releases) 下载 `cc-bar-vX.Y.Z-windows-x64.zip`，解压后运行 `cc-bar.exe` 即可（需要 Windows 10/11，WebView2 运行时一般已自带）。设置里可以打开「开机自动启动」。
+**安装**：从 [Releases](https://github.com/snozzz/cc-bar/releases) 下载 `cc-bar-vX.Y.Z-windows-x64.exe`，双击运行即可，无需安装（需要 Windows 10/11，WebView2 运行时一般已自带；首次运行如出现 SmartScreen 提示，点「更多信息 → 仍要运行」）。设置里可以打开「开机自动启动」。
 
 与 macOS 版的差异：
 
@@ -76,7 +76,7 @@ INSTALL=1 scripts/build-app.sh     # 构建并安装到 /Applications，随后�
 
 - 只构建不安装：`scripts/build-app.sh`，产物在 `build/cc-bar.app`
 - 通用包（arm64 + x86_64）：`UNIVERSAL=1 scripts/build-app.sh`
-- 也可以在 [Releases](https://github.com/snozzz/cc-bar/releases) 下载打好的 `cc-bar-vX.Y.Z-macos.zip`。App 为 ad-hoc 签名，首次打开如被拦截，执行 `xattr -dr com.apple.quarantine /Applications/cc-bar.app` 或在「系统设置 → 隐私与安全性」中允许。
+- 也可以在 [Releases](https://github.com/snozzz/cc-bar/releases) 下载 `cc-bar-vX.Y.Z-macos.dmg`，打开后把 cc-bar 拖进「应用程序」。App 为 ad-hoc 签名，首次打开请右键 → 打开；如仍被拦截，执行 `xattr -dr com.apple.quarantine /Applications/cc-bar.app` 或在「系统设置 → 隐私与安全性」中允许。
 
 启动后在设置里可打开「开机自动启动」。
 
