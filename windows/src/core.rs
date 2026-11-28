@@ -23,6 +23,7 @@ pub const WM_APP_SHOW: u32 = WM_APP + 3;
 pub const WM_APP_IPC: u32 = WM_APP + 4;
 pub const WM_APP_EVENT: u32 = WM_APP + 5;
 pub const WM_APP_REFRESHED: u32 = WM_APP + 6;
+pub const WM_APP_HIDE: u32 = WM_APP + 7;
 
 pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 

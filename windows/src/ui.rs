@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::core::{self, core, Event, WM_APP_EVENT, WM_APP_IPC, WM_APP_REFRESHED, WM_APP_SHOW, WM_APP_TRAY, WM_APP_UPDATE};
+use crate::core::{self, core, Event, WM_APP_EVENT, WM_APP_HIDE, WM_APP_IPC, WM_APP_REFRESHED, WM_APP_SHOW, WM_APP_TRAY, WM_APP_UPDATE};
 use crate::render::{self, Bar};
 use crate::util::{self, wide};
 
@@ -82,6 +82,7 @@ struct Ui {
     last_tip: RefCell<String>,
     refresh_minutes: Cell<u32>,
     pending_route: RefCell<Option<String>>,
+    mouse_hook: Cell<HHOOK>,
 }
 
 thread_local! {
@@ -108,6 +109,7 @@ thread_local! {
         last_tip: RefCell::new(String::new()),
         refresh_minutes: Cell::new(0),
         pending_route: RefCell::new(None),
+        mouse_hook: Cell::new(HHOOK::default()),
     }));
 }
 
@@ -187,6 +189,12 @@ pub fn signal_existing(route: Option<&str>) -> bool {
         let Ok(h) = FindWindowW(MAIN_CLASS, None) else { return false };
         if h.is_invalid() {
             return false;
+        }
+        // 允许已运行的实例把面板切到前台（否则会被系统的前台锁拦住）
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
         }
         if let Some(r) = route {
             let bytes = r.as_bytes();
@@ -570,6 +578,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             return LRESULT(1);
         }
+        WM_APP_HIDE => hide_panel(),
         WM_APP_IPC => process_ipc(),
         WM_APP_EVENT => process_events(),
         WM_APP_REFRESHED => {
@@ -841,6 +850,7 @@ fn reveal_panel() {
         let _ = ShowWindow(p, SW_SHOW);
         let _ = SetForegroundWindow(p);
     }
+    set_mouse_hook(true);
     if let Some(wv) = u.webview.borrow().as_ref() {
         let _ = wv.focus();
     }
@@ -854,11 +864,45 @@ fn reveal_panel() {
     }
 }
 
+/// 面板打开期间的低级鼠标钩子：点击面板与悬浮球以外的任何位置都关闭面板。
+/// 只靠 WM_ACTIVATE 不够——面板没能成为前台窗口时（前台锁）就收不到失去焦点的消息。
+unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        let u = ui();
+        let inside = |h: HWND| {
+            let r = window_rect(h);
+            info.pt.x >= r.left && info.pt.x < r.right && info.pt.y >= r.top && info.pt.y < r.bottom
+        };
+        if u.panel_visible.get() && !inside(u.panel.get()) && !inside(u.ball.get()) {
+            let _ = PostMessageW(Some(u.main.get()), WM_APP_HIDE, WPARAM(0), LPARAM(0));
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+fn set_mouse_hook(on: bool) {
+    let u = ui();
+    unsafe {
+        let old = u.mouse_hook.replace(HHOOK::default());
+        if !old.is_invalid() {
+            let _ = UnhookWindowsHookEx(old);
+        }
+        if on {
+            let hinst: Option<HINSTANCE> = GetModuleHandleW(None).ok().map(|m| m.into());
+            if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0) {
+                u.mouse_hook.set(h);
+            }
+        }
+    }
+}
+
 fn hide_panel() {
     let u = ui();
     if !u.panel_visible.get() {
         return;
     }
+    set_mouse_hook(false);
     u.panel_visible.set(false);
     u.last_hidden.set(Some(Instant::now()));
     unsafe {
