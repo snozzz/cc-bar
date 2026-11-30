@@ -19,7 +19,44 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
     private let projectCache = LockedCache<String, (project: String?, plan: String?)>()
     /// aicode 返回的 Gemini 模型组有哪些窗口（AI Pro：5 小时 + 每周；家庭组 / Starter：只有每周），结构很少变化，缓存 6 小时
-    private let geminiWindowsCache = LockedCache<String, (at: Date, kinds: [WindowKind])>()
+    private let geminiWindowsCache = LockedCache<String, (at: Date, info: GeminiGroupInfo)>()
+
+    /// Gemini 模型组的结构：有哪些窗口、包含哪些模型
+    struct GeminiGroupInfo: Sendable {
+        var kinds: [WindowKind]
+        var caption: String?
+    }
+
+    /// agy 自己 /usage 的结果（只对 agy 当前登录的账号有效），缓存 4 分钟：每次调用要启动 agy，约 5 秒
+    private let agyUsageCache = LockedCache<String, (at: Date, groups: [[String: Any]])>()
+
+    static func agyBinary() -> String? {
+        let home = Paths.home.path
+        for path in ["\(home)/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
+            where FileManager.default.isExecutableFile(atPath: path) { return path }
+        return Shell.which("agy")
+    }
+
+    /// 运行 `agy -p /usage --output-format json`，与 agy 里看到的完全一致（含 Gemini 模型组的 5 小时与每周额度）。
+    /// 这部分数据 agy 通过 gRPC 从新的 aicode 后端获取，没有可直接调用的 REST 接口，所以借用 agy 本身
+    func agyUsageGroups(email: String) async -> [[String: Any]]? {
+        if let c = agyUsageCache[email], Date().timeIntervalSince(c.at) < 240 { return c.groups }
+        guard let bin = Self.agyBinary() else { return nil }
+        let dir = Paths.caches.appendingPathComponent("agy-usage", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let groups: [[String: Any]]? = await Task.detached {
+            guard let r = try? Shell.run(bin, ["-p", "/usage", "--output-format", "json"], timeout: 40,
+                                         currentDirectory: dir, environment: ["AGY_CLI_DISABLE_AUTO_UPDATE": "1", "NO_COLOR": "1"]),
+                  r.status == 0, let json = r.stdout.jsonObject(),
+                  J.string(json["status"]) == "SUCCESS" else { return nil }
+            return J.array(J.dict(J.dict(json["command"])?["data"])?["groups"])?.compactMap { $0 as? [String: Any] }
+        }.value
+        // agy 读的是钥匙串里的当前账号：期间若切换了账号，结果不属于这个账号
+        guard let groups, !groups.isEmpty,
+              J.string(readLive()?.json["id_token_email"])?.lowercased() == email.lowercased() else { return nil }
+        agyUsageCache[email] = (Date(), groups)
+        return groups
+    }
 
     /// 额度窗口类型
     public enum WindowKind: String, Sendable, CaseIterable {
@@ -203,10 +240,12 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
         async let modelsTask = try? call("fetchAvailableModels", token: token, body: body)
         async let summaryTask = try? call("retrieveUserQuotaSummary", token: token, body: body)
         async let kindsTask = geminiWindowKinds(token: token, email: email)
-        let (models, summary, kinds) = await (modelsTask, summaryTask, kindsTask)
-        guard models != nil || summary != nil else { throw ProviderError.unsupported("无法获取 Antigravity 额度") }
+        async let agyTask: [[String: Any]]? = isLive ? agyUsageGroups(email: email) : nil
+        let (models, summary, kinds, agy) = await (modelsTask, summaryTask, kindsTask, agyTask)
+        guard models != nil || summary != nil || agy != nil else { throw ProviderError.unsupported("无法获取 Antigravity 额度") }
 
-        var snapshot = Self.parse(models: models ?? [:], summary: summary ?? [:], geminiKinds: kinds)
+        var snapshot = Self.parse(models: models ?? [:], summary: summary ?? [:], geminiKinds: kinds?.kinds,
+                                  geminiCaption: kinds?.caption, agyGroups: agy)
         snapshot.plan = info?.plan
         snapshot.email = J.string(json["id_token_email"])
         return (snapshot, refreshed)
@@ -214,8 +253,8 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
     /// 新的 aicode 额度接口能告诉我们 Gemini 模型组有哪些窗口；但它目前还不统计实际用量（agy 只在影子模式下调用它），
     /// 所以只取结构，具体用量仍以 cloudcode-pa 为准
-    private func geminiWindowKinds(token: String, email: String) async -> [WindowKind]? {
-        if let c = geminiWindowsCache[email], Date().timeIntervalSince(c.at) < 6 * 3600 { return c.kinds }
+    private func geminiWindowKinds(token: String, email: String) async -> GeminiGroupInfo? {
+        if let c = geminiWindowsCache[email], Date().timeIntervalSince(c.at) < 6 * 3600 { return c.info }
         guard let json = try? await HTTP.json(URL(string: "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus")!,
                                               headers: ["Authorization": "Bearer \(token)", "User-Agent": Self.userAgent]),
               let groups = J.array(J.dict(json["quotaSummary"])?["groups"]) else { return nil }
@@ -225,9 +264,9 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
                 return WindowKind.parse(J.string(b["refreshWindowLabel"])) ?? WindowKind.parse(J.string(b["bucketId"]))
             }
             if !kinds.isEmpty {
-                let sorted = WindowKind.allCases.filter(kinds.contains)
-                geminiWindowsCache[email] = (Date(), sorted)
-                return sorted
+                let info = GeminiGroupInfo(kinds: WindowKind.allCases.filter(kinds.contains), caption: Self.modelsCaption(J.string(g["description"])))
+                geminiWindowsCache[email] = (Date(), info)
+                return info
             }
         }
         return nil
@@ -246,21 +285,55 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
         let summary = (try? await call("retrieveUserQuotaSummary", token: token, body: body)) ?? [:]
         var quota: [String: Any]
         do { quota = try await call("retrieveUserQuota", token: token, body: body) } catch { quota = ["error": error.localizedDescription] }
-        var status: [String: Any] = [:]
-        for version in ["v1alpha", "v1main", "v1beta", "v1"] {
-            for method in ["POST", "GET"] {
-                let key = "\(method) \(version)"
-                do {
-                    status[key] = try await HTTP.json(URL(string: "https://aicode.googleapis.com/\(version):fetchQuotaStatus")!, method: method,
-                                                      headers: ["Authorization": "Bearer \(token)", "User-Agent": Self.userAgent],
-                                                      jsonBody: method == "POST" ? [:] : nil)
-                } catch {
-                    status[key] = String(error.localizedDescription.prefix(160))
-                }
-            }
-        }
+        let status = (try? await HTTP.json(URL(string: "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus")!,
+                                           headers: ["Authorization": "Bearer \(token)", "User-Agent": Self.userAgent])) ?? [:]
         return ["loadCodeAssist": load, "fetchAvailableModels": models, "retrieveUserQuotaSummary": summary, "retrieveUserQuota": quota,
                 "fetchQuotaStatus": status]
+    }
+
+    /// agy /usage 的分组：`{name, description, buckets: [{window, remaining_fraction, reset_time}]}`
+    static func parseAgyGroups(_ groups: [[String: Any]]) -> [UsageSection]? {
+        var out: [UsageSection] = []
+        for (gi, g) in groups.enumerated() {
+            var windows: [RateWindow] = []
+            for case let b as [String: Any] in J.array(g["buckets"]) ?? [] {
+                guard let remaining = J.double(b["remaining_fraction"]) else { continue }
+                let kind = WindowKind.parse(J.string(b["window"])) ?? WindowKind.parse(J.string(b["id"]))
+                var reset = J.date(b["reset_time"])
+                if let r = reset, r.timeIntervalSince1970 < 86400 { reset = nil }   // 1970 表示该窗口还没开始计算
+                windows.append(RateWindow(id: J.string(b["id"]) ?? "\(gi)-\(windows.count)",
+                                          title: kind?.title ?? (J.string(b["name"]) ?? "额度"),
+                                          usedPercent: (1 - remaining) * 100, resetsAt: reset, windowSeconds: kind?.seconds))
+            }
+            windows.sort { ($0.windowSeconds ?? 0) < ($1.windowSeconds ?? 0) }
+            guard !windows.isEmpty else { continue }
+            out.append(UsageSection(id: "agy-group\(gi)", title: groupTitle(J.string(g["name"])),
+                                    subtitle: modelsCaption(J.string(g["description"])), windows: windows))
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /// 「Models within this group: A, B, C」→「包含 A、B、C」
+    static func modelsCaption(_ raw: String?) -> String? {
+        guard let raw, let range = raw.range(of: "Models within this group:") else { return nil }
+        let names = raw[range.upperBound...].split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return names.isEmpty ? nil : "包含 " + names.joined(separator: "、")
+    }
+
+    /// 折叠的「全部模型」明细（来自 fetchAvailableModels）
+    static func allModelsSection(_ models: [String: Any]) -> UsageSection? {
+        var seen = Set<String>()
+        var list: [RateWindow] = []
+        for (key, v) in J.dict(models["models"]) ?? [:] {
+            guard !key.hasPrefix("tab_"), let m = J.dict(v), let name = J.string(m["displayName"]),
+                  let quota = J.dict(m["quotaInfo"]), let remaining = J.double(quota["remainingFraction"]),
+                  !seen.contains(name) else { continue }
+            seen.insert(name)
+            list.append(RateWindow(id: "m-\(key)", title: name, usedPercent: (1 - remaining) * 100, resetsAt: J.date(quota["resetTime"])))
+        }
+        guard !list.isEmpty else { return nil }
+        return UsageSection(id: "models", title: "全部模型", windows: list.sorted { $0.title < $1.title }, collapsed: true)
     }
 
     /// Gemini 各模型共用一个额度池，cloudcode-pa 只返回其中「最紧张」的那个窗口（剩余比例最低）。
@@ -298,12 +371,20 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
     static func groupTitle(_ raw: String?) -> String {
         guard let raw else { return "模型组" }
-        if raw.lowercased().contains("claude") && raw.lowercased().contains("gpt") { return "Claude / GPT 模型" }
-        return raw.replacingOccurrences(of: " models", with: " 模型")
+        let l = raw.lowercased()
+        if l.contains("claude") && l.contains("gpt") { return "Claude / GPT 模型" }
+        if l.contains("gemini") { return "Gemini 模型" }
+        return raw.replacingOccurrences(of: " models", with: " 模型").replacingOccurrences(of: " Models", with: " 模型")
     }
 
-    static func parse(models: [String: Any], summary: [String: Any], geminiKinds: [WindowKind]? = nil, now: Date = Date()) -> UsageSnapshot {
+    static func parse(models: [String: Any], summary: [String: Any], geminiKinds: [WindowKind]? = nil, geminiCaption: String? = nil,
+                      agyGroups: [[String: Any]]? = nil, now: Date = Date()) -> UsageSnapshot {
         var sections: [UsageSection] = []
+        if let agyGroups, let agySections = parseAgyGroups(agyGroups), !agySections.isEmpty {
+            sections = agySections
+            if let all = allModelsSection(models) { sections.append(all) }
+            return UsageSnapshot(sections: sections)
+        }
 
         // 1) 分组额度（5 小时 + 每周）
         for (gi, g) in (J.array(summary["groups"]) ?? []).enumerated() {
@@ -320,7 +401,8 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
             }
             windows.sort { ($0.windowSeconds ?? 0) < ($1.windowSeconds ?? 0) }
             if !windows.isEmpty {
-                sections.append(UsageSection(id: "group\(gi)", title: groupTitle(J.string(group["displayName"])), windows: windows))
+                sections.append(UsageSection(id: "group\(gi)", title: groupTitle(J.string(group["displayName"])),
+                                             subtitle: modelsCaption(J.string(group["description"])), windows: windows))
             }
         }
 
@@ -339,7 +421,7 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
         let gemini = list.filter { $0.key.hasPrefix("gemini") }
         if let worst = gemini.min(by: { $0.remaining < $1.remaining }) {
-            sections.append(UsageSection(id: "gemini", title: "Gemini 模型",
+            sections.append(UsageSection(id: "gemini", title: "Gemini 模型", subtitle: geminiCaption,
                                          windows: geminiWindows(worst.remaining, reset: worst.reset, kinds: geminiKinds, now: now)))
         }
         // 没有分组汇总时，把非 Gemini 模型也单独列出

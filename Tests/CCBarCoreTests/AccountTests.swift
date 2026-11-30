@@ -419,8 +419,9 @@ final class PinTests: XCTestCase {
     var file: URL!
 
     override func setUp() {
-        UserDefaults.standard.removeObject(forKey: "pinnedAccounts")
-        file = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-test-\(UUID().uuidString).json")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-pin-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        file = dir.appendingPathComponent("accounts.json")
         store = AccountStore(file: file)
         fake = FakeProvider(.antigravity)
         manager = AccountManager(store: store, providers: [fake])
@@ -428,8 +429,21 @@ final class PinTests: XCTestCase {
 
     override func tearDown() {
         for a in store.all() { store.remove(a) }
-        try? FileManager.default.removeItem(at: file)
-        UserDefaults.standard.removeObject(forKey: "pinnedAccounts")
+        try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+    }
+
+    /// 被其它工具切到第三个账号：不是「切换前的账号」，不干预
+    func testDoesNotFightOtherTools() async throws {
+        try skipWithoutKeychain()
+        for (e, t) in [("a@x.com", "ta"), ("c@x.com", "tc"), ("b@x.com", "tb")] {
+            fake.live = cred(e, t)
+            await manager.syncLive(.antigravity)
+        }
+        let a = store.find(provider: .antigravity, identity: "a@x.com")!
+        try await manager.switchTo(a)   // 从 b 切到 a
+        fake.live = cred("c@x.com", "tc")
+        XCTAssertNil(manager.restorePinIfReverted(.antigravity))
+        XCTAssertEqual(J.string(fake.live?.json["email"]), "c@x.com")
     }
 
     func cred(_ email: String, _ token: String) -> Credential { Credential(json: ["email": email, "token": token])! }
@@ -504,5 +518,24 @@ final class GeminiWindowTests: XCTestCase {
     func testWithoutStructureInfersFromReset() {
         XCTAssertEqual(AntigravityProvider.geminiWindows(0.5, reset: now.addingTimeInterval(3 * 86400), kinds: nil, now: now).map(\.title), ["本周"])
         XCTAssertEqual(AntigravityProvider.geminiWindows(0.5, reset: now.addingTimeInterval(3600), kinds: nil, now: now).map(\.title), ["5 小时", "本周"])
+    }
+}
+
+final class AgyUsageParsingTests: XCTestCase {
+    func testParsesAgyUsageGroups() throws {
+        let json = """
+        [{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 3.8 Flash",
+          "buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.62,"reset_time":"2026-12-04T14:18:36Z"},
+                     {"id":"gemini-5h","window":"5h","remaining_fraction":0.81,"reset_time":"2026-11-30T18:43:52Z"}]},
+         {"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, GPT-OSS 120B",
+          "buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]
+        """
+        let groups = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String: Any]])
+        let sections = try XCTUnwrap(AntigravityProvider.parseAgyGroups(groups))
+        XCTAssertEqual(sections.map(\.title), ["Gemini 模型", "Claude / GPT 模型"])
+        XCTAssertEqual(sections[0].subtitle, "包含 Gemini 4 Neon、Gemini 4 Carbon、Gemini 3.8 Flash")
+        XCTAssertEqual(sections[0].windows.map(\.title), ["5 小时", "本周"])
+        XCTAssertEqual(sections[0].windows[1].usedPercent, 38, accuracy: 0.01)
+        XCTAssertNil(sections[1].windows[0].resetsAt, "1970 表示窗口尚未开始")
     }
 }

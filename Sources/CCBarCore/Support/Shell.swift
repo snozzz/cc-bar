@@ -28,11 +28,17 @@ public enum Shell {
         _ executable: String,
         _ arguments: [String],
         stdin: Data? = nil,
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 20,
+        currentDirectory: URL? = nil,
+        environment: [String: String]? = nil
     ) throws -> Result {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let currentDirectory { process.currentDirectoryURL = currentDirectory }
+        if let environment {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        }
 
         let outPipe = Pipe()
         let errPipe = Pipe()

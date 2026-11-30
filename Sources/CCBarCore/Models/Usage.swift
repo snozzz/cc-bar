@@ -78,13 +78,16 @@ public struct RateWindow: Identifiable, Hashable, Sendable {
 public struct UsageSection: Identifiable, Hashable, Sendable {
     public var id: String
     public var title: String?
+    /// 标题下的一行说明（例如该模型组包含哪些模型）
+    public var subtitle: String?
     public var windows: [RateWindow]
     /// 默认折叠（例如 Antigravity 的全部模型明细）
     public var collapsed: Bool
 
-    public init(id: String, title: String? = nil, windows: [RateWindow], collapsed: Bool = false) {
+    public init(id: String, title: String? = nil, subtitle: String? = nil, windows: [RateWindow], collapsed: Bool = false) {
         self.id = id
         self.title = title
+        self.subtitle = subtitle
         self.windows = windows
         self.collapsed = collapsed
     }

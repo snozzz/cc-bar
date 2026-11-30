@@ -57,7 +57,15 @@ struct ProviderDetailView: View {
                 if let snap = usage.snapshot {
                     ForEach(snap.sections.filter { !$0.collapsed }) { section in
                         VStack(alignment: .leading, spacing: 10) {
-                            if let title = section.title { SectionTitle(text: title) }
+                            if let title = section.title {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    SectionTitle(text: title)
+                                    if let sub = section.subtitle {
+                                        Text(sub).font(.system(size: 10)).foregroundStyle(.tertiary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
                             ForEach(section.windows) { w in
                                 UsageBar(window: w, accent: provider.accent, now: now)
                             }

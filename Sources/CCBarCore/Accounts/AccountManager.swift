@@ -36,7 +36,7 @@ public final class AccountManager: @unchecked Sendable {
             let identity = try await p.identify(live)
             let account = try await save(live, identity: identity, provider: id)
             // 新的登录（凭据与所有已保存账号都不同）说明是用户在 CLI 里主动登录的，选定账号跟着它走
-            if Self.pinnable.contains(id) && (isNewLogin || pinnedAccountID(id) == nil) { setPin(id, account.id) }
+            if Self.restoresEnabled && Self.pinnable.contains(id) && (isNewLogin || pin(id) == nil) { setPin(id, account.id) }
             return LiveState(account: account, credential: live, error: nil, reverted: reverted)
         } catch {
             return LiveState(account: nil, credential: live, error: error.localizedDescription, reverted: reverted)
@@ -45,34 +45,56 @@ public final class AccountManager: @unchecked Sendable {
 
     // MARK: - 选定账号
 
-    /// 切换后记住用户选定的账号，用来识别「仍在运行的旧会话刷新 token 时把登录写回去」。
+    /// 切换后记住用户选定的账号，以及从哪个账号切过来，用来识别「仍在运行的旧会话刷新 token 时把登录写回去」。
     /// 只对 Antigravity 生效：Google 刷新不会轮换 refresh token，旧会话写回的凭据与已保存的那份完全相同，
     /// 能可靠识别，恢复也不会让任何 token 失效。（Claude / Codex 的 refresh token 会轮换，不做自动恢复）
     static let pinnable: Set<ProviderID> = [.antigravity]
-    private static let pinsKey = "pinnedAccounts"
 
-    public func pinnedAccountID(_ id: ProviderID) -> String? {
-        (UserDefaults.standard.dictionary(forKey: Self.pinsKey) as? [String: String])?[id.rawValue]
+    /// 调试命令 / 截图模式下关闭，避免与正在运行的 cc-bar 互相覆盖
+    public static var restoresEnabled = true
+
+    struct Pin: Codable {
+        var account: String
+        /// 从哪个账号切换过来：只有 CLI 被改回成这个账号时才恢复（其它工具切到别的账号不干预）
+        var from: String?
+        var at: Date
     }
 
-    func setPin(_ id: ProviderID, _ accountID: String?) {
-        var pins = (UserDefaults.standard.dictionary(forKey: Self.pinsKey) as? [String: String]) ?? [:]
-        pins[id.rawValue] = accountID
-        UserDefaults.standard.set(pins, forKey: Self.pinsKey)
+    /// 选定账号存在 Application Support 的文件里，所有 cc-bar 实例共用同一份
+    private var pinsFile: URL { store.directory.appendingPathComponent("pins.json") }
+    private let pinsLock = NSLock()
+
+    private func loadPins() -> [String: Pin] {
+        guard let data = try? Data(contentsOf: pinsFile) else { return [:] }
+        return (try? JSONDecoder().decode([String: Pin].self, from: data)) ?? [:]
     }
 
-    /// CLI 的当前登录若被旧会话改回了另一个已保存账号，恢复为用户选定的账号。只做本地读写，可以频繁调用
+    func pin(_ id: ProviderID) -> Pin? {
+        pinsLock.withLock { loadPins()[id.rawValue] }
+    }
+
+    public func pinnedAccountID(_ id: ProviderID) -> String? { pin(id)?.account }
+
+    func setPin(_ id: ProviderID, _ accountID: String?, from: String? = nil) {
+        pinsLock.withLock {
+            var pins = loadPins()
+            pins[id.rawValue] = accountID.map { Pin(account: $0, from: from, at: Date()) }
+            if let data = try? JSONEncoder().encode(pins) { try? Paths.atomicWrite(data, to: pinsFile, permissions: 0o600) }
+        }
+    }
+
+    /// CLI 的当前登录若被旧会话改回了「切换前的那个账号」，恢复为用户选定的账号。只做本地读写，可以频繁调用
     @discardableResult
     public func restorePinIfReverted(_ id: ProviderID) -> (restored: SavedAccount, from: SavedAccount)? {
-        guard Self.pinnable.contains(id), let pinID = pinnedAccountID(id), let pinned = store.account(id: pinID),
-              let pinnedSecret = store.secret(for: pinned) else { return nil }
+        guard Self.restoresEnabled, Self.pinnable.contains(id), let pin = pin(id), let fromID = pin.from,
+              let pinned = store.account(id: pin.account), let pinnedSecret = store.secret(for: pinned),
+              let previous = store.account(id: fromID), let previousSecret = store.secret(for: previous) else { return nil }
         let p = provider(id)
         guard let live = p.readLive() else { return nil }
         let fp = p.fingerprint(live)
-        guard fp != p.fingerprint(pinnedSecret),
-              let other = store.all(id).first(where: { $0.id != pinID && (store.secret(for: $0).map { p.fingerprint($0) == fp } ?? false) }),
+        guard fp != p.fingerprint(pinnedSecret), fp == p.fingerprint(previousSecret),
               (try? p.activate(pinnedSecret)) != nil else { return nil }
-        return (pinned, other)
+        return (pinned, previous)
     }
 
     /// 保存凭据（已存在相同身份则更新）
@@ -159,7 +181,7 @@ public final class AccountManager: @unchecked Sendable {
             try? store.setSecret(secret, for: account)
         }
         try p.activate(secret)
-        if Self.pinnable.contains(account.provider) { setPin(account.provider, account.id) }
+        if Self.pinnable.contains(account.provider) { setPin(account.provider, account.id, from: current.account?.id) }
     }
 
     /// 正在运行的 CLI 会话数（它们仍在使用切换前的账号）

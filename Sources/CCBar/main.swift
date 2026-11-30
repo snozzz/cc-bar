@@ -1,6 +1,11 @@
 import AppKit
 import CCBarCore
 
+// 调试命令与截图模式不做「恢复选定账号」，避免和正在运行的 cc-bar 互相覆盖 CLI 的登录
+if CommandLine.arguments.count > 1 || ProcessInfo.processInfo.environment["CCBAR_SNAPSHOT"] != nil {
+    AccountManager.restoresEnabled = false
+}
+
 // 调试入口：`CCBar --probe` 在终端打印所有 Provider 的额度（不启动 UI）
 if CommandLine.arguments.contains("--probe") {
     let sem = DispatchSemaphore(value: 0)

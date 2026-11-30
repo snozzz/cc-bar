@@ -5,6 +5,8 @@ import Foundation
 /// - 凭据：~/Library/Application Support/cc-bar/secrets/<provider>.<id>.bin（AES-GCM 加密，主密钥在钥匙串 `cc-bar.master`）
 public final class AccountStore: @unchecked Sendable {
     private let file: URL
+    /// 账号库所在目录（其它共享状态也放在这里）
+    public var directory: URL { file.deletingLastPathComponent() }
     private let secretsDir: URL
     private let lock = NSLock()
     private var accounts: [SavedAccount]
