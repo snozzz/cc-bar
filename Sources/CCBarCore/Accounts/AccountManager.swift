@@ -20,19 +20,59 @@ public final class AccountManager: @unchecked Sendable {
         public var account: SavedAccount?
         public var credential: Credential?
         public var error: String?
+        /// 正在运行的旧会话把登录改回了这个账号，cc-bar 已恢复为用户选定的账号
+        public var reverted: SavedAccount?
     }
 
     /// 同步 CLI 当前账号：识别身份并保存/更新到账号库
     @discardableResult
     public func syncLive(_ id: ProviderID) async -> LiveState {
         let p = provider(id)
-        guard let live = p.readLive() else { return LiveState(account: nil, credential: nil, error: nil) }
+        let reverted = restorePinIfReverted(id)?.from
+        guard let live = p.readLive() else { return LiveState(account: nil, credential: nil, error: nil, reverted: reverted) }
+        let fp = p.fingerprint(live)
+        let isNewLogin = !store.all(id).contains { store.secret(for: $0).map { p.fingerprint($0) == fp } ?? false }
         do {
             let identity = try await p.identify(live)
-            return LiveState(account: try await save(live, identity: identity, provider: id), credential: live, error: nil)
+            let account = try await save(live, identity: identity, provider: id)
+            // 新的登录（凭据与所有已保存账号都不同）说明是用户在 CLI 里主动登录的，选定账号跟着它走
+            if Self.pinnable.contains(id) && (isNewLogin || pinnedAccountID(id) == nil) { setPin(id, account.id) }
+            return LiveState(account: account, credential: live, error: nil, reverted: reverted)
         } catch {
-            return LiveState(account: nil, credential: live, error: error.localizedDescription)
+            return LiveState(account: nil, credential: live, error: error.localizedDescription, reverted: reverted)
         }
+    }
+
+    // MARK: - 选定账号
+
+    /// 切换后记住用户选定的账号，用来识别「仍在运行的旧会话刷新 token 时把登录写回去」。
+    /// 只对 Antigravity 生效：Google 刷新不会轮换 refresh token，旧会话写回的凭据与已保存的那份完全相同，
+    /// 能可靠识别，恢复也不会让任何 token 失效。（Claude / Codex 的 refresh token 会轮换，不做自动恢复）
+    static let pinnable: Set<ProviderID> = [.antigravity]
+    private static let pinsKey = "pinnedAccounts"
+
+    public func pinnedAccountID(_ id: ProviderID) -> String? {
+        (UserDefaults.standard.dictionary(forKey: Self.pinsKey) as? [String: String])?[id.rawValue]
+    }
+
+    func setPin(_ id: ProviderID, _ accountID: String?) {
+        var pins = (UserDefaults.standard.dictionary(forKey: Self.pinsKey) as? [String: String]) ?? [:]
+        pins[id.rawValue] = accountID
+        UserDefaults.standard.set(pins, forKey: Self.pinsKey)
+    }
+
+    /// CLI 的当前登录若被旧会话改回了另一个已保存账号，恢复为用户选定的账号。只做本地读写，可以频繁调用
+    @discardableResult
+    public func restorePinIfReverted(_ id: ProviderID) -> (restored: SavedAccount, from: SavedAccount)? {
+        guard Self.pinnable.contains(id), let pinID = pinnedAccountID(id), let pinned = store.account(id: pinID),
+              let pinnedSecret = store.secret(for: pinned) else { return nil }
+        let p = provider(id)
+        guard let live = p.readLive() else { return nil }
+        let fp = p.fingerprint(live)
+        guard fp != p.fingerprint(pinnedSecret),
+              let other = store.all(id).first(where: { $0.id != pinID && (store.secret(for: $0).map { p.fingerprint($0) == fp } ?? false) }),
+              (try? p.activate(pinnedSecret)) != nil else { return nil }
+        return (pinned, other)
     }
 
     /// 保存凭据（已存在相同身份则更新）
@@ -119,6 +159,19 @@ public final class AccountManager: @unchecked Sendable {
             try? store.setSecret(secret, for: account)
         }
         try p.activate(secret)
+        if Self.pinnable.contains(account.provider) { setPin(account.provider, account.id) }
+    }
+
+    /// 正在运行的 CLI 会话数（它们仍在使用切换前的账号）
+    public func runningSessions(_ id: ProviderID) -> Int {
+        let name: String
+        switch id {
+        case .antigravity: name = "agy"
+        case .codex: name = "codex"
+        case .claude: name = "claude"
+        }
+        guard let r = try? Shell.run("/usr/bin/pgrep", ["-x", name], timeout: 5), r.status == 0 else { return 0 }
+        return r.stdoutString.split(separator: "\n").count
     }
 
     /// 查询某个账号的额度，自动持久化刷新后的 token。

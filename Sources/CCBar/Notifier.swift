@@ -62,7 +62,8 @@ final class Notifier {
         UserDefaults.standard.set(Array(notified), forKey: defaultsKey)
     }
 
-    private func post(title: String, body: String) {
+    func post(title: String, body: String) {
+        guard canNotify else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body

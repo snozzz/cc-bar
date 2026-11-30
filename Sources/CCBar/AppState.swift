@@ -52,6 +52,10 @@ final class AppState: ObservableObject {
     }
 
     private var timer: Timer?
+    /// 每 30 秒检查一次：切换后仍在运行的旧 agy 会话是否把登录改回去了
+    private var guardTimer: Timer?
+    /// 本次切换后已经提醒过「被旧会话改回」的服务（避免旧会话每小时刷新时反复弹提示）
+    private var revertNotified: Set<ProviderID> = []
     private var lastCostScan: [ProviderID: Date] = [:]
     private var inactiveFetchedAt: [String: Date] = [:]
     private var cancellables: Set<AnyCancellable> = []
@@ -84,6 +88,12 @@ final class AppState: ObservableObject {
     }
 
     private func scheduleTimer() {
+        if guardTimer == nil {
+            guardTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.guardPinnedAccounts() }
+            }
+            guardTimer?.tolerance = 5
+        }
         timer?.invalidate()
         let interval = TimeInterval(settings.refreshMinutes * 60)
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
@@ -121,6 +131,7 @@ final class AppState: ObservableObject {
 
         let manager = self.manager
         let live = await manager.syncLive(id)
+        if let from = live.reverted, let to = live.account { notifyReverted(id, from: from, to: to) }
         let saved = manager.store.all(id)
         let previousRows = states[id]?.accounts ?? []
         let previousByAccount = Dictionary(grouping: previousRows, by: { $0.account.id })
@@ -192,19 +203,55 @@ final class AppState: ObservableObject {
             do {
                 try await manager.switchTo(account, workspace: usage.workspace?.id)
                 await refresh(account.provider)
+                revertNotified.remove(account.provider)
+                let manager = self.manager
+                let sessions = await Task.detached { manager.runningSessions(account.provider) }.value
+                let target = usage.workspace.map { "\(account.displayName)（\($0.plan ?? $0.title)）" } ?? account.displayName
                 let hint: String
                 switch account.provider {
-                case .claude: hint = "新开的 Claude Code 会话将使用该账号"
-                case .codex: hint = "新开的 Codex 会话将使用该账号"
-                case .antigravity: hint = "新开的 agy 会话将使用该账号"
+                case .claude:
+                    hint = sessions > 0 ? "已在运行的 \(sessions) 个 Claude Code 会话需重启才会使用新账号" : "新开的 Claude Code 会话将使用该账号"
+                case .codex:
+                    hint = "新开的 Codex 会话将使用该账号"
+                case .antigravity:
+                    hint = sessions > 0
+                        ? "已在运行的 \(sessions) 个 agy 会话仍在用原账号，需重启；它们刷新时若把登录改回去，cc-bar 会自动恢复"
+                        : "新开的 agy 会话将使用该账号"
                 }
-                let target = usage.workspace.map { "\(account.displayName)（\($0.plan ?? $0.title)）" } ?? account.displayName
-                showToast("已切换到 \(target)，\(hint)")
+                showToast("已切换到 \(target)。\(hint)")
             } catch where ProviderError.isLoginExpired(error) {
                 markNeedsRelogin(account)
                 showToast("「\(account.displayName)」的登录已失效（可能在 CLI 里 logout 过），请点「重新登录」")
             } catch {
                 showToast("切换失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 旧会话把登录改回去后，cc-bar 已恢复为选定账号：每次切换后只提醒一次
+    private func notifyReverted(_ id: ProviderID, from: SavedAccount, to: SavedAccount) {
+        guard !revertNotified.contains(id) else { return }
+        revertNotified.insert(id)
+        let manager = self.manager
+        Task {
+            let n = await Task.detached { manager.runningSessions(id) }.value
+            let who = id == .antigravity ? "agy" : id.shortName
+            let tail = n > 0 ? "请重启这 \(n) 个 \(who) 会话，否则它们刷新时还会改回去（cc-bar 会继续自动恢复）" : "已恢复"
+            showToast("正在运行的 \(who) 会话把登录改回了 \(from.displayName)，已恢复为 \(to.displayName)。\(tail)")
+            if settings.notificationsEnabled {
+                notifier.post(title: "cc-bar 已恢复 \(id.shortName) 账号", body: "旧的 \(who) 会话把登录改回了 \(from.displayName)，已恢复为 \(to.displayName)")
+            }
+        }
+    }
+
+    /// 轻量检查（只读写本地钥匙串，不联网）
+    private func guardPinnedAccounts() {
+        let manager = self.manager
+        for id in [ProviderID.antigravity] where settings.isEnabled(id) {
+            Task {
+                guard let r = await Task.detached(operation: { manager.restorePinIfReverted(id) }).value else { return }
+                notifyReverted(id, from: r.from, to: r.restored)
+                await refresh(id)
             }
         }
     }

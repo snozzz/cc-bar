@@ -3,6 +3,8 @@ import Foundation
 public enum HTTPError: Error, LocalizedError {
     case status(Int, String)
     case invalidResponse
+    /// 重试后仍无法连上服务器（网络 / 代理 / TLS 问题）
+    case network(String)
 
     public var errorDescription: String? {
         switch self {
@@ -15,6 +17,7 @@ public enum HTTPError: Error, LocalizedError {
                 return "HTTP \(code)\(snippet.isEmpty ? "" : "：\(snippet)")"
             }
         case .invalidResponse: return "无效的服务器响应"
+        case .network(let m): return "网络连接失败：\(m)，稍后会自动重试"
         }
     }
 
@@ -49,12 +52,47 @@ public enum HTTP {
         if req.value(forHTTPHeaderField: "Accept") == nil {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await send(req)
         guard let http = response as? HTTPURLResponse else { throw HTTPError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
             throw HTTPError.status(http.statusCode, String(decoding: data, as: UTF8.self))
         }
         return data
+    }
+
+    /// 网络抖动（代理不稳定、TLS 握手失败等）时自动重试。
+    /// 请求肯定没到达服务器的错误任何方法都可重试；可能已到达的（超时、连接中断）只对 GET 重试，
+    /// 避免重复提交会轮换 refresh token 的刷新请求。
+    private static func send(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        let neverSent: Set<URLError.Code> = [.secureConnectionFailed, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                                             .notConnectedToInternet, .serverCertificateUntrusted, .clientCertificateRejected]
+        let maybeSent: Set<URLError.Code> = [.networkConnectionLost, .timedOut]
+        var attempt = 0
+        while true {
+            do {
+                return try await session.data(for: req)
+            } catch let error as URLError {
+                let retryable = neverSent.contains(error.code) || (req.httpMethod == "GET" && maybeSent.contains(error.code))
+                if retryable && attempt < 2 {
+                    attempt += 1
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 700_000_000)
+                    continue
+                }
+                throw HTTPError.network(describe(error))
+            }
+        }
+    }
+
+    static func describe(_ error: URLError) -> String {
+        switch error.code {
+        case .secureConnectionFailed, .serverCertificateUntrusted, .clientCertificateRejected: return "TLS 握手失败（网络或代理不稳定）"
+        case .timedOut: return "请求超时"
+        case .cannotFindHost, .dnsLookupFailed: return "无法解析域名"
+        case .cannotConnectToHost: return "无法连接服务器"
+        case .networkConnectionLost: return "连接中断"
+        case .notConnectedToInternet: return "未连接网络"
+        default: return error.localizedDescription
+        }
     }
 
     public static func json(

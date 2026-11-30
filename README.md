@@ -38,7 +38,7 @@
 |---|---|---|---|
 | **Claude Code** | `api.anthropic.com/api/oauth/usage`（5 小时 / 本周 / Opus·Sonnet 周 / 额外用量） | 钥匙串 `Claude Code-credentials` + `~/.claude.json` | `~/.claude/projects/**/*.jsonl` |
 | **Codex** | `chatgpt.com/backend-api/wham/usage`（5 小时 / 本周 / 代码审查 / Credits，按工作区分别查询） | `~/.codex/auth.json` | `~/.codex/sessions/**/*.jsonl(.zst)` |
-| **Antigravity** | cloudcode-pa `retrieveUserQuotaSummary`（模型组 5 小时 / 本周）+ `fetchAvailableModels`（各模型剩余） | 钥匙串 `gemini` / `antigravity`（agy CLI） | 暂不支持（本地无 token 日志） |
+| **Antigravity** | cloudcode-pa `retrieveUserQuotaSummary`（Claude / GPT 模型组 5 小时 / 本周）+ `fetchAvailableModels`（Gemini 与各模型剩余）+ aicode `fetchQuotaStatus`（Gemini 模型组有哪些窗口：AI Pro 为 5 小时 + 每周，家庭组 / Starter 为每周） | 钥匙串 `gemini` / `antigravity`（agy CLI） | 暂不支持（本地无 token 日志） |
 
 ## Windows 版
 
@@ -88,6 +88,7 @@ INSTALL=1 scripts/build-app.sh     # 构建并安装到 /Applications，随后�
 2. **添加账号**：在终端里用一个**临时的独立配置目录**运行官方登录命令（Claude：`CLAUDE_CONFIG_DIR` + `CLAUDE_SECURESTORAGE_CONFIG_DIR`；Codex：`CODEX_HOME`），登录完成后 cc-bar 读取并保存新账号，然后删除临时目录和临时钥匙串项。CLI 当前的登录不会被改动。
 3. **切换账号**：先把当前账号的最新凭据（CLI 可能刚刷新过 token）存回账号库，确认目标账号的登录仍然有效，再把它的凭据写回 CLI 的位置。之后**新开**的 CLI 会话即使用新账号；已经在运行的会话需要重启。
 4. 非当前账号的 token 过期时，cc-bar 会自动刷新并保存，所以长时间不用的账号也能正常查看额度、随时切换。
+5. **正在运行的会话**：切换只影响之后新开的会话。agy 的旧会话每小时刷新 token 时会把它自己的登录写回钥匙串，cc-bar 会在 30 秒内发现并恢复为你选定的账号，同时提醒你重启这些会话；如果你是在 agy 里重新登录了别的账号（全新的 token），cc-bar 会把它当作主动切换并跟随。
 
 ### Codex 的工作区（个人 Plus + Business 等）
 

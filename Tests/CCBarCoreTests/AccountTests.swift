@@ -410,3 +410,99 @@ final class CodexWorkspaceParsingTests: XCTestCase {
         XCTAssertEqual(codex.selectedWorkspace(cred(account: "b")), "b")
     }
 }
+
+/// 旧 agy 会话刷新时把登录写回去：cc-bar 应恢复为用户选定的账号；用户主动重新登录则跟随
+final class PinTests: XCTestCase {
+    var store: AccountStore!
+    var fake: FakeProvider!
+    var manager: AccountManager!
+    var file: URL!
+
+    override func setUp() {
+        UserDefaults.standard.removeObject(forKey: "pinnedAccounts")
+        file = FileManager.default.temporaryDirectory.appendingPathComponent("ccbar-test-\(UUID().uuidString).json")
+        store = AccountStore(file: file)
+        fake = FakeProvider(.antigravity)
+        manager = AccountManager(store: store, providers: [fake])
+    }
+
+    override func tearDown() {
+        for a in store.all() { store.remove(a) }
+        try? FileManager.default.removeItem(at: file)
+        UserDefaults.standard.removeObject(forKey: "pinnedAccounts")
+    }
+
+    func cred(_ email: String, _ token: String) -> Credential { Credential(json: ["email": email, "token": token])! }
+
+    func testRestoresPinnedAccountAfterOldSessionWritesBack() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("a@x.com", "ta")
+        await manager.syncLive(.antigravity)
+        fake.live = cred("b@x.com", "tb")
+        await manager.syncLive(.antigravity)
+        let a = store.find(provider: .antigravity, identity: "a@x.com")!
+        let b = store.find(provider: .antigravity, identity: "b@x.com")!
+
+        try await manager.switchTo(a)
+        XCTAssertEqual(manager.pinnedAccountID(.antigravity), a.id)
+
+        // 仍在运行、登录着 b 的 agy 会话刷新 token 后写回（refresh token 不变）
+        fake.live = cred("b@x.com", "tb")
+        let r = manager.restorePinIfReverted(.antigravity)
+        XCTAssertEqual(r?.from.id, b.id)
+        XCTAssertEqual(J.string(fake.live?.json["email"]), "a@x.com")
+
+        // syncLive 也会顺带恢复并报告
+        fake.live = cred("b@x.com", "tb")
+        let live = await manager.syncLive(.antigravity)
+        XCTAssertEqual(live.reverted?.id, b.id)
+        XCTAssertEqual(live.account?.id, a.id)
+    }
+
+    func testFollowsDeliberateNewLogin() async throws {
+        try skipWithoutKeychain()
+        fake.live = cred("a@x.com", "ta")
+        await manager.syncLive(.antigravity)
+        fake.live = cred("b@x.com", "tb")
+        await manager.syncLive(.antigravity)
+        let a = store.find(provider: .antigravity, identity: "a@x.com")!
+        try await manager.switchTo(a)
+
+        // 用户在 agy 里重新登录了 b（全新的 token）→ 视为主动切换
+        fake.live = cred("b@x.com", "tb-new")
+        let live = await manager.syncLive(.antigravity)
+        XCTAssertNil(live.reverted)
+        XCTAssertEqual(live.account?.email, "b@x.com")
+        XCTAssertNil(manager.restorePinIfReverted(.antigravity))
+        XCTAssertEqual(J.string(fake.live?.json["token"]), "tb-new")
+    }
+}
+
+final class GeminiWindowTests: XCTestCase {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testFiveHourBindingWithWeeklyUnknown() {
+        let ws = AntigravityProvider.geminiWindows(0.86, reset: now.addingTimeInterval(4 * 3600), kinds: [.fiveHour, .weekly], now: now)
+        XCTAssertEqual(ws.map(\.title), ["5 小时", "本周"])
+        XCTAssertEqual(ws[0].usedPercent, 14, accuracy: 0.01)
+        XCTAssertFalse(ws[0].unknown)
+        XCTAssertTrue(ws[1].unknown)
+    }
+
+    func testFamilyAccountOnlyWeekly() {
+        let ws = AntigravityProvider.geminiWindows(0.69, reset: now.addingTimeInterval(4 * 86400), kinds: [.weekly], now: now)
+        XCTAssertEqual(ws.map(\.title), ["本周"])
+        XCTAssertEqual(ws[0].usedPercent, 31, accuracy: 0.01)
+    }
+
+    func testUnusedPoolMeansAllWindowsZero() {
+        let ws = AntigravityProvider.geminiWindows(1, reset: now.addingTimeInterval(5 * 3600), kinds: [.fiveHour, .weekly], now: now)
+        XCTAssertFalse(ws.contains { $0.unknown })
+        XCTAssertEqual(ws.map(\.usedPercent), [0, 0])
+    }
+
+    func testWithoutStructureInfersFromReset() {
+        XCTAssertEqual(AntigravityProvider.geminiWindows(0.5, reset: now.addingTimeInterval(3 * 86400), kinds: nil, now: now).map(\.title), ["本周"])
+        XCTAssertEqual(AntigravityProvider.geminiWindows(0.5, reset: now.addingTimeInterval(3600), kinds: nil, now: now).map(\.title), ["5 小时", "本周"])
+    }
+}

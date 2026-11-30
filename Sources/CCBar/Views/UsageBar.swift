@@ -14,18 +14,25 @@ struct UsageBar: View {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(window.title).font(.system(size: 12, weight: .medium))
                 Spacer()
-                Text(Format.percent(window.usedPercent))
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(color)
-                Text("已用").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                if window.unknown {
+                    Text("—").font(.system(size: 14, weight: .semibold, design: .rounded)).foregroundStyle(.secondary)
+                } else {
+                    Text(Format.percent(window.usedPercent))
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(color)
+                    Text("已用").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                }
             }
-            ProgressTrack(fraction: window.usedPercent / 100, color: color,
-                          marker: window.expectedPercent(now: now).map { $0 / 100 })
+            ProgressTrack(fraction: window.unknown ? 0 : window.usedPercent / 100, color: color,
+                          marker: window.unknown ? nil : window.expectedPercent(now: now).map { $0 / 100 })
                 .frame(height: 7)
-                .help(paceHelp)
+                .help(window.unknown ? "" : paceHelp)
             HStack(spacing: 4) {
-                if let reset = window.resetsAt {
+                if window.unknown {
+                    Text(window.note ?? "暂无用量数据")
+                    Spacer()
+                } else if let reset = window.resetsAt {
                     Image(systemName: "arrow.clockwise").font(.system(size: 8.5, weight: .semibold))
                     Text(Format.countdown(to: reset, now: now))
                     Spacer()

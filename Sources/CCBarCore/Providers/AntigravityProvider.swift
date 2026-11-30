@@ -18,6 +18,26 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
     static let userAgent = "antigravity/cc-bar-\(AppInfo.version)"
 
     private let projectCache = LockedCache<String, (project: String?, plan: String?)>()
+    /// aicode 返回的 Gemini 模型组有哪些窗口（AI Pro：5 小时 + 每周；家庭组 / Starter：只有每周），结构很少变化，缓存 6 小时
+    private let geminiWindowsCache = LockedCache<String, (at: Date, kinds: [WindowKind])>()
+
+    /// 额度窗口类型
+    public enum WindowKind: String, Sendable, CaseIterable {
+        case fiveHour, daily, weekly
+        var seconds: TimeInterval { self == .fiveHour ? 5 * 3600 : self == .daily ? 86400 : 7 * 86400 }
+        var title: String { Format.windowTitle(seconds: seconds) }
+        static func parse(_ raw: String?) -> WindowKind? {
+            let r = (raw ?? "").lowercased()
+            if r.contains("5h") || r.contains("five") { return .fiveHour }
+            if r.contains("week") { return .weekly }
+            if r.contains("daily") || r.contains("day") { return .daily }
+            return nil
+        }
+        /// 根据重置剩余时间推断窗口类型
+        static func infer(resetIn seconds: TimeInterval) -> WindowKind {
+            seconds <= 5.5 * 3600 ? .fiveHour : seconds <= 26 * 3600 ? .daily : .weekly
+        }
+    }
 
     public init() {}
 
@@ -182,13 +202,88 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
         async let modelsTask = try? call("fetchAvailableModels", token: token, body: body)
         async let summaryTask = try? call("retrieveUserQuotaSummary", token: token, body: body)
-        let (models, summary) = await (modelsTask, summaryTask)
+        async let kindsTask = geminiWindowKinds(token: token, email: email)
+        let (models, summary, kinds) = await (modelsTask, summaryTask, kindsTask)
         guard models != nil || summary != nil else { throw ProviderError.unsupported("无法获取 Antigravity 额度") }
 
-        var snapshot = Self.parse(models: models ?? [:], summary: summary ?? [:])
+        var snapshot = Self.parse(models: models ?? [:], summary: summary ?? [:], geminiKinds: kinds)
         snapshot.plan = info?.plan
         snapshot.email = J.string(json["id_token_email"])
         return (snapshot, refreshed)
+    }
+
+    /// 新的 aicode 额度接口能告诉我们 Gemini 模型组有哪些窗口；但它目前还不统计实际用量（agy 只在影子模式下调用它），
+    /// 所以只取结构，具体用量仍以 cloudcode-pa 为准
+    private func geminiWindowKinds(token: String, email: String) async -> [WindowKind]? {
+        if let c = geminiWindowsCache[email], Date().timeIntervalSince(c.at) < 6 * 3600 { return c.kinds }
+        guard let json = try? await HTTP.json(URL(string: "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus")!,
+                                              headers: ["Authorization": "Bearer \(token)", "User-Agent": Self.userAgent]),
+              let groups = J.array(J.dict(json["quotaSummary"])?["groups"]) else { return nil }
+        for case let g as [String: Any] in groups where (J.string(g["displayName"]) ?? "").lowercased().contains("gemini") {
+            let kinds = (J.array(g["buckets"]) ?? []).compactMap { b -> WindowKind? in
+                guard let b = b as? [String: Any] else { return nil }
+                return WindowKind.parse(J.string(b["refreshWindowLabel"])) ?? WindowKind.parse(J.string(b["bucketId"]))
+            }
+            if !kinds.isEmpty {
+                let sorted = WindowKind.allCases.filter(kinds.contains)
+                geminiWindowsCache[email] = (Date(), sorted)
+                return sorted
+            }
+        }
+        return nil
+    }
+
+    /// 调试：返回三个接口的原始响应（不写回钥匙串）
+    public func debugRaw(_ credential: Credential) async throws -> [String: Any] {
+        var json = credential.json
+        let (token, _) = try await validToken(&json, isLive: false)
+        let load = try await call("loadCodeAssist", token: token, body: [
+            "metadata": ["ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"],
+        ])
+        let project = J.string(load["cloudaicompanionProject"]) ?? J.string(J.dict(load["cloudaicompanionProject"])?["id"])
+        let body: [String: Any] = project.map { ["project": $0] } ?? [:]
+        let models = (try? await call("fetchAvailableModels", token: token, body: body)) ?? [:]
+        let summary = (try? await call("retrieveUserQuotaSummary", token: token, body: body)) ?? [:]
+        var quota: [String: Any]
+        do { quota = try await call("retrieveUserQuota", token: token, body: body) } catch { quota = ["error": error.localizedDescription] }
+        var status: [String: Any] = [:]
+        for version in ["v1alpha", "v1main", "v1beta", "v1"] {
+            for method in ["POST", "GET"] {
+                let key = "\(method) \(version)"
+                do {
+                    status[key] = try await HTTP.json(URL(string: "https://aicode.googleapis.com/\(version):fetchQuotaStatus")!, method: method,
+                                                      headers: ["Authorization": "Bearer \(token)", "User-Agent": Self.userAgent],
+                                                      jsonBody: method == "POST" ? [:] : nil)
+                } catch {
+                    status[key] = String(error.localizedDescription.prefix(160))
+                }
+            }
+        }
+        return ["loadCodeAssist": load, "fetchAvailableModels": models, "retrieveUserQuotaSummary": summary, "retrieveUserQuota": quota,
+                "fetchQuotaStatus": status]
+    }
+
+    /// Gemini 各模型共用一个额度池，cloudcode-pa 只返回其中「最紧张」的那个窗口（剩余比例最低）。
+    /// 由重置时间判断它是 5 小时还是每周窗口，填入真实用量；其余窗口标为用量未知（只知道比它宽松）。
+    static func geminiWindows(_ remaining: Double, reset: Date?, kinds: [WindowKind]?, now: Date) -> [RateWindow] {
+        let binding = reset.map { WindowKind.infer(resetIn: $0.timeIntervalSince(now)) } ?? .weekly
+        var all = kinds ?? (binding == .weekly ? [.weekly] : [.fiveHour, .weekly])
+        if !all.contains(binding) { all.append(binding) }
+        all = WindowKind.allCases.filter(all.contains)
+        let unused = remaining >= 0.9999
+        return all.map { kind in
+            if kind == binding {
+                return RateWindow(id: "gemini-\(kind.rawValue)", title: kind.title, usedPercent: (1 - remaining) * 100,
+                                  resetsAt: reset, windowSeconds: kind.seconds)
+            }
+            if unused {
+                // 最紧张的窗口都没用过，其它窗口自然也是 0
+                return RateWindow(id: "gemini-\(kind.rawValue)", title: kind.title, usedPercent: 0, windowSeconds: kind.seconds,
+                                  note: "尚未使用")
+            }
+            return RateWindow(id: "gemini-\(kind.rawValue)", title: kind.title, usedPercent: 0, windowSeconds: kind.seconds,
+                              note: "比 \(binding.title)额度宽松，服务端未提供具体用量", unknown: true)
+        }
     }
 
     static func planName(id: String?, name: String?) -> String? {
@@ -207,7 +302,7 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
         return raw.replacingOccurrences(of: " models", with: " 模型")
     }
 
-    static func parse(models: [String: Any], summary: [String: Any]) -> UsageSnapshot {
+    static func parse(models: [String: Any], summary: [String: Any], geminiKinds: [WindowKind]? = nil, now: Date = Date()) -> UsageSnapshot {
         var sections: [UsageSection] = []
 
         // 1) 分组额度（5 小时 + 每周）
@@ -244,9 +339,8 @@ public final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
         let gemini = list.filter { $0.key.hasPrefix("gemini") }
         if let worst = gemini.min(by: { $0.remaining < $1.remaining }) {
-            sections.append(UsageSection(id: "gemini", title: "Gemini 模型", windows: [
-                RateWindow(id: "gemini", title: "共享额度", usedPercent: (1 - worst.remaining) * 100, resetsAt: worst.reset),
-            ]))
+            sections.append(UsageSection(id: "gemini", title: "Gemini 模型",
+                                         windows: geminiWindows(worst.remaining, reset: worst.reset, kinds: geminiKinds, now: now)))
         }
         // 没有分组汇总时，把非 Gemini 模型也单独列出
         if sections.count == (gemini.isEmpty ? 0 : 1) {

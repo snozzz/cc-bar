@@ -50,15 +50,18 @@ public struct RateWindow: Identifiable, Hashable, Sendable {
     /// 窗口总时长（秒），用于计算「理论进度」
     public var windowSeconds: TimeInterval?
     public var note: String?
+    /// 服务端没有给出该窗口的具体用量（只知道它存在），界面显示「—」与 note
+    public var unknown: Bool
 
     public init(id: String, title: String, usedPercent: Double, resetsAt: Date? = nil,
-                windowSeconds: TimeInterval? = nil, note: String? = nil) {
+                windowSeconds: TimeInterval? = nil, note: String? = nil, unknown: Bool = false) {
         self.id = id
         self.title = title
         self.usedPercent = max(0, min(100, usedPercent))
         self.resetsAt = resetsAt
         self.windowSeconds = windowSeconds
         self.note = note
+        self.unknown = unknown
     }
 
     public var remainingPercent: Double { 100 - usedPercent }
@@ -103,19 +106,20 @@ public struct UsageSnapshot: Hashable, Sendable {
         self.fetchedAt = fetchedAt
     }
 
-    /// 所有非折叠窗口
+    /// 所有非折叠、用量已知的窗口
     public var primaryWindows: [RateWindow] {
-        sections.filter { !$0.collapsed }.flatMap(\.windows)
+        sections.filter { !$0.collapsed }.flatMap(\.windows).filter { !$0.unknown }
     }
 
-    /// 最短周期窗口（通常是 5 小时）
+    /// 短周期窗口（通常是 5 小时）；有多个分组时取用得最多的那个（例如 Antigravity 的 Gemini 与 Claude/GPT）
     public var sessionWindow: RateWindow? {
-        primaryWindows.first { ($0.windowSeconds ?? .infinity) <= 6 * 3600 } ?? primaryWindows.first
+        let short = primaryWindows.filter { ($0.windowSeconds ?? .infinity) <= 6 * 3600 }
+        return short.max { $0.usedPercent < $1.usedPercent } ?? primaryWindows.first
     }
 
-    /// 周窗口
+    /// 周窗口；有多个时取用得最多的那个
     public var weeklyWindow: RateWindow? {
-        primaryWindows.first { ($0.windowSeconds ?? 0) >= 6 * 86400 }
+        primaryWindows.filter { ($0.windowSeconds ?? 0) >= 6 * 86400 }.max { $0.usedPercent < $1.usedPercent }
     }
 
     /// 最紧张的窗口已用百分比
